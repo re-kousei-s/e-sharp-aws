@@ -1,11 +1,11 @@
 #!/bin/sh
-# 構成図（../architecture-live.drawio）を、この監視ツールに埋め込む SVG にする。docker がいる。
+# 構成図（../diagrams/architecture-live.drawio）を、この監視ツールに埋め込む SVG にする。docker がいる。
 # 監視ツールは、図の部品の ID（sc・s3v・ec21 など）を目印に状態を重ねるので、drawio で直すときも ID は変えない。
 set -eu
 cd "$(dirname "$0")"
 work=$(mktemp -d "$(pwd)/.diagram.XXXX")
 trap 'rm -rf "$work"' EXIT
-cp ../architecture-live.drawio "$work/in.drawio"
+cp ../diagrams/architecture-live.drawio "$work/in.drawio"
 docker run --rm --network none -v "$work:/data" rlespinasse/drawio-desktop-headless:latest -x -f svg -o /data/out.svg /data/in.drawio
 python3 - "$work/out.svg" diagram.svg <<'PY'
 import re, sys

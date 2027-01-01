@@ -11,7 +11,7 @@
 | `monitor/` | 実際の台数などを構成図に重ねて見るツール（AWS CLI を使う） |
 | `tools/` | 負荷試験など |
 | `config/matrix.yaml` | 追跡と判定の設定 |
-| `*.drawio` | 構成図（`live`：今の構成、`ec2`：製品版の予定） |
+| `diagrams/` | 構成図（`architecture-live`：今の構成、`architecture-ec2`：製品版の予定。`old/` は SQS・SageMaker を使っていた頃の古い図） |
 
 ## ビルドとテスト
 ```sh
