@@ -113,7 +113,7 @@ let queue = [], sent = 0, dropped = 0, lastPostMs = 0, error = "";
 let recognize = false, live = null;   // live = { sid, pc, answered }
 let fileUrl = null, relayTimer = 0;   // サンプル動画を流すとき
 let sample = null;   // 選んだサンプル動画。この端末の中（IndexedDB）に覚えておき、開き直しても選び直さない
-let lastTs = 0, startedAt = 0;   // 認識の状態の表示用：処理し終えた映像の撮影時刻と、開始した時刻
+let lastTs = 0, startedAt = 0, shotTs = 0;   // 認識の状態の表示用：処理し終えた映像の撮影時刻、開始した時刻、最後に撮った時刻
 
 // 覚えている動画を読み書きする。value を省くと読むだけ。使えない端末では、覚えないだけ
 function videoStore(value) {
@@ -268,13 +268,15 @@ async function add(frame, w, h, ts) {
   encoder.encode(frame, { keyFrame: group.ts.length === 0 });
   frame.close();
   group.ts.push(ts);
+  shotTs = ts;
   if (group.ts.length >= groupSize) { groupSize = GROUP; await closeGroup(); }
 }
 let encoding = null;   // 圧縮の結果を入れる束（閉じている途中も指す）
 
 let jpegs = [];
 function grabJpeg() {
-  jpegs.push({ ts_ms: Math.round(serverNow()), jpeg: snapshot() });
+  shotTs = Math.round(serverNow());
+  jpegs.push({ ts_ms: shotTs, jpeg: snapshot() });
   if (jpegs.length >= BATCH) closeJpegs();
 }
 function closeJpegs() {
@@ -400,7 +402,9 @@ function showBanner() {
   else if (running && !recognize) [tone, text] = ["wait", "停止中：管理画面の「開始」を待っています"];
   else if (running) {
     const age = Math.max(0, Math.round((serverNow() - lastTs) / 1000));
-    if (lastTs >= startedAt) [tone, text] = age < 60 ? ["ok", `認識中（${age} 秒前の映像まで処理済み）`] : ["bad", `認識が遅れています（最後の結果は ${age} 秒前の映像）`];
+    // 動画が終わると新しい映像は来ないので、最後に撮った分まで済んでいれば「遅れ」ではなく「終わり」
+    if (fileUrl && $("video").ended && shotTs >= startedAt && lastTs >= shotTs) [tone, text] = ["ok", "動画の最後まで認識が終わりました"];
+    else if (lastTs >= startedAt) [tone, text] = age < 60 ? ["ok", `認識中（${age} 秒前の映像まで処理済み）`] : ["bad", `認識が遅れています（最後の結果は ${age} 秒前の映像）`];
     else if (serverNow() - startedAt < 90000) [tone, text] = ["wait", "開始しました：認識の準備中（最初の結果まで 1 分ほど）"];
     else [tone, text] = ["bad", "映像を送っていますが、認識の結果がまだ返りません"];
   }
@@ -478,7 +482,7 @@ async function start() {
   if (file) await openFile(file); else await openCamera();
   h264 = await canH264();
   resetEncoder(); jpegs = [];
-  queue = []; sent = 0; dropped = 0; error = ""; lastTs = 0; running = true; session++;
+  queue = []; sent = 0; dropped = 0; error = ""; lastTs = shotTs = 0; running = true; session++;
   $("toggle").hidden = false;
   showState();
   keepAwake(); captureLoop(); sendLoop(); statusLoop();
