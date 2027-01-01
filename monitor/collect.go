@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,7 +27,12 @@ const (
 )
 
 // live は、いまの構成で使っている Lambda（実行ログを読む）。ほかは、止めてある昔の構成のもの。
+// 画面の中では hdt-… の名前で扱い、AWS に聞くときだけ、実際の名前（NAME-…）にする。
 var live = []string{"hdt-admin", "hdt-auth", "hdt-scaler"}
+
+var prefix = env("NAME", "hdt")
+
+func realName(name string) string { return prefix + strings.TrimPrefix(name, "hdt") }
 
 type phone struct {
 	ID       string `json:"id"`
@@ -115,8 +121,8 @@ func newCollector() *collector {
 	c := &collector{d: data{Errors: map[string]string{}, Runs: map[string][]run{}, Scaler: json.RawMessage("{}"),
 		Instances: []instance{}, Phones: []phone{}, LambdaAll: []string{}},
 		done: map[string]bool{}, started: map[string]bool{}, seen: map[string]bool{}, wake: make(chan struct{}, 1),
-		table: env("TABLE", "hdt"), bucket: env("FRAMES_BUCKET", "hdt-frames-ACCOUNT_ID"), apiName: env("API_NAME", "hdt-ingest-rest"),
-		stage: env("STAGE", "v1"), spot: env("ASG_SPOT", "hdt-worker-spot"), ondemand: env("ASG_ONDEMAND", "hdt-worker-ondemand")}
+		table: env("TABLE", prefix), bucket: os.Getenv("FRAMES_BUCKET"), apiName: env("API_NAME", prefix+"-ingest-rest"),
+		stage: env("STAGE", "v1"), spot: env("ASG_SPOT", prefix+"-worker-spot"), ondemand: env("ASG_ONDEMAND", prefix+"-worker-ondemand")}
 	go c.loop()
 	return c
 }
@@ -276,7 +282,7 @@ func (c *collector) logs(ctx context.Context, name string) error {
 			Message   string `json:"message"`
 		} `json:"events"`
 	}
-	err := aws(ctx, &out, "logs", "filter-log-events", "--log-group-name", "/aws/lambda/"+name, "--filter-pattern", `"REPORT RequestId"`,
+	err := aws(ctx, &out, "logs", "filter-log-events", "--log-group-name", "/aws/lambda/"+realName(name), "--filter-pattern", `"REPORT RequestId"`,
 		"--start-time", strconv.FormatInt(from.UnixMilli(), 10), "--max-items", "5000")
 	if err != nil && !strings.Contains(err.Error(), "ResourceNotFoundException") { // 一度も動いていなければ、ログの入れ物がまだない
 		return err
@@ -396,6 +402,11 @@ func (c *collector) functions(ctx context.Context) error {
 	if err := aws(ctx, &names, "lambda", "list-functions", "--query", "Functions[].FunctionName"); err != nil {
 		return err
 	}
+	for i, n := range names { // 画面の中の名前にそろえる
+		if j := slices.IndexFunc(live, func(l string) bool { return realName(l) == n }); j >= 0 {
+			names[i] = live[j]
+		}
+	}
 	slices.Sort(names)
 	c.mu.Lock()
 	c.d.LambdaAll = names
@@ -435,7 +446,7 @@ func (c *collector) metrics(ctx context.Context, h *history, end time.Time) erro
 	for _, f := range live {
 		h.Functions[f] = map[string][]float64{}
 		for _, name := range []string{"Invocations", "Errors", "Throttles"} {
-			h.Functions[f][strings.ToLower(name)] = add("AWS/Lambda", name, "Sum", dim{"FunctionName", f})
+			h.Functions[f][strings.ToLower(name)] = add("AWS/Lambda", name, "Sum", dim{"FunctionName", realName(f)})
 		}
 	}
 	for key, name := range map[string]string{"count": "Count", "e4xx": "4XXError", "e5xx": "5XXError"} {

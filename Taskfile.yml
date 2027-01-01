@@ -1,0 +1,116 @@
+# いるもの：task・AWS CLI（ログイン済み）・docker。ほか（Go・Rust・Terraform）は docker の中で動かす。
+version: "3"
+silent: true
+
+vars:
+  TF: sh scripts/tf.sh
+  GO: docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v {{.ROOT_DIR}}:/src -v hdt-go-cache:/go -e GOCACHE=/go/cache golang:1.27.5-bookworm
+
+tasks:
+  default:
+    cmds: [task --list]
+
+  deploy:
+    desc: ビルドして AWS に置く（初めてのときも、更新のときも）
+    deps: [build, init]
+    cmds:
+      - "{{.TF}} apply {{.CLI_ARGS}}"
+      - task: urls
+
+  plan:
+    desc: AWS に置くと何が変わるかを見る（何も変えない）
+    deps: [build, init]
+    cmds: ["{{.TF}} plan {{.CLI_ARGS}}"]
+
+  urls:
+    desc: 管理画面・送信ページの URL と、管理用のトークンを出す
+    cmds:
+      - |
+        echo "送信ページ（スマホで開く）： $({{.TF}} output -raw sender_url)"
+        echo "管理画面：               $({{.TF}} output -raw admin_url)"
+        echo "管理画面のトークン：     $({{.TF}} output -raw admin_token)"
+        echo "端末のトークン：         $({{.TF}} output -raw device_token)"
+
+  destroy:
+    desc: AWS に置いたものを、すべて消す（記録も消える）
+    prompt: 数えた記録も映像も、すべて消えます。続けますか？
+    deps: [init]
+    cmds: ["{{.TF}} destroy {{.CLI_ARGS}}"]
+
+  build:
+    desc: Lambda とワーカーを作る
+    deps: [build:lambda, build:bundle]
+
+  build:lambda:
+    sources: [lambda/**/*]
+    generates: [build/lambda/*.zip]
+    deps: [go-cache]
+    cmds: ["{{.GO}} /src/lambda/build.sh /src/build/lambda"]
+
+  build:worker:
+    desc: 認識のプログラム（Rust）を作る。初めは 5 分ほどかかる
+    sources: [worker/src/**/*, worker/Cargo.*, worker/Dockerfile, worker/build.sh]
+    generates: [build/worker/hdt-worker]
+    cmds: ["worker/build.sh {{.ROOT_DIR}}/build/worker"]
+
+  build:bundle:
+    deps: [build:worker]
+    sources: [build/worker/hdt-worker, worker/hdt-worker.service, config/matrix.yaml, scripts/build-bundle.sh]
+    generates: [build/worker.tgz]
+    cmds: [sh scripts/build-bundle.sh]
+
+  check:
+    desc: テストと、Terraform の書き方の確認（AWS には触らない）
+    deps: [go-cache, build]
+    cmds:
+      - "{{.GO}} sh -c 'cd /src/lambda && go vet ./... && go test ./... && cd ../monitor && go vet ./... && go test ./...'"
+      - "{{.TF}} fmt -check -recursive"
+      - task: init
+      - "{{.TF}} validate"
+      - "{{.TF}} test"
+
+  monitor:key:
+    desc: 監視ツール用の、見るだけの鍵を作る（1 回だけ）
+    cmds:
+      - |
+        set -eu
+        dir="$HOME/.config/hdt-monitor"; file="$dir/credentials"
+        if [ -e "$file" ]; then echo "$file がもうあります。作り直すときは、先にどけてください"; exit 1; fi
+        user=$({{.TF}} output -raw monitor_user)
+        mkdir -p "$dir"; chmod 700 "$dir"; umask 077
+        aws iam create-access-key --user-name "$user" --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text |
+          awk '{print "[default]\naws_access_key_id = " $1 "\naws_secret_access_key = " $2}' > "$file"
+        echo "$file に置きました"
+
+  monitor:up:
+    desc: 監視ツールを動かす（http://localhost:18100）
+    cmds:
+      - |
+        set -eu
+        export NAME=$({{.TF}} output -raw name) REGION=$({{.TF}} output -raw region) FRAMES_BUCKET=$({{.TF}} output -raw frames_bucket)
+        docker compose -f monitor/docker-compose.yml up -d --build
+
+  monitor:down:
+    desc: 監視ツールを止める
+    cmds: ["FRAMES_BUCKET=- docker compose -f monitor/docker-compose.yml down"]
+
+  loadtest:
+    desc: 負荷試験。例 task loadtest VIDEO=/path/people.mp4 PHONES=10 LOOPS=3（AWS の料金がかかる）
+    requires: {vars: [VIDEO]}
+    vars: {PHONES: '{{.PHONES | default "10"}}', LOOPS: '{{.LOOPS | default "3"}}'}
+    cmds:
+      - |
+        set -eu
+        file=$(mktemp); trap 'rm -f "$file"' EXIT
+        printf 'HDT_ADMIN_URL=%s\nHDT_ADMIN_TOKEN=%s\nHDT_TOKEN=%s\nHDT_API=%s\n' "$({{.TF}} output -raw admin_url)" "$({{.TF}} output -raw admin_token)" "$({{.TF}} output -raw device_token)" "$({{.TF}} output -raw frames_url)" > "$file"
+        docker build -q -t hdt-load-test -f tools/Dockerfile tools >/dev/null
+        docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$file:/env:ro" -v "$PWD/tools/load_test.py:/load_test.py:ro" -v "{{.VIDEO}}:/video.mp4:ro" hdt-load-test python -u -B /load_test.py {{.PHONES}} {{.LOOPS}} 120
+
+  init:
+    internal: true
+    cmds: ["{{.TF}} init -input=false >/dev/null"]
+
+  go-cache:
+    internal: true
+    status: [docker volume inspect hdt-go-cache]
+    cmds: ["docker run --rm -v hdt-go-cache:/go golang:1.27.5-bookworm chmod -R a+rwX /go"]

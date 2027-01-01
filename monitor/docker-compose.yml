@@ -1,5 +1,5 @@
-# 監視ツール。docker compose up -d --build で動かし、http://localhost:18100 を開く（このサーバーの中からだけ。外には出さない）
-# 鍵は、見るだけの IAM ユーザー hdt-monitor のもの。~/.config/hdt-monitor/credentials に置く（リポジトリには入れない）
+# 監視ツール。task monitor:up で動かし、http://localhost:18100 を開く（このサーバーの中からだけ。外には出さない）
+# 鍵は、見るだけの IAM ユーザー（名前-monitor）のもの。task monitor:key が ~/.config/hdt-monitor/credentials に置く（リポジトリには入れない）
 name: hdt-monitor
 services:
   monitor:
@@ -17,7 +17,9 @@ services:
     environment:
       LISTEN: ":18100"
       HOME: /tmp
-      AWS_REGION: ap-northeast-1
+      AWS_REGION: ${REGION:-ap-northeast-1}
+      NAME: ${NAME:-hdt}
+      FRAMES_BUCKET: ${FRAMES_BUCKET:?task monitor:up で動かしてください}
       AWS_SHARED_CREDENTIALS_FILE: /aws/credentials
       AWS_EC2_METADATA_DISABLED: "true"
     logging: {driver: json-file, options: {max-size: 5m, max-file: "2"}}

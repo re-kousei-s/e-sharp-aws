@@ -1,0 +1,17 @@
+#!/bin/bash
+set -eux
+cat > /etc/hdt-worker.env <<'ENV'
+AWS_REGION=${region}
+AWS_DEFAULT_REGION=${region}
+FRAMES_BUCKET=${frames}
+TABLE=${table}
+ENV
+mkdir -p /opt/hdt
+# S3 のゲートウェイ型エンドポイントだけで取れる（インターネットには出ない）
+for i in 1 2 3 4 5 6 7 8; do aws s3 cp --region ${region} ${source} /tmp/worker.tgz && break; sleep 3; done
+tar xzf /tmp/worker.tgz -C /opt/hdt --no-same-owner
+rm /tmp/worker.tgz
+chown -R ec2-user:ec2-user /opt/hdt
+install -m 644 /opt/hdt/hdt-worker.service /etc/systemd/system/hdt-worker.service
+systemctl daemon-reload
+systemctl enable --now hdt-worker

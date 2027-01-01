@@ -7,3 +7,10 @@ target/
 __pycache__/
 *.pyc
 credentials
+build/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+.monitor.env
+.task/
