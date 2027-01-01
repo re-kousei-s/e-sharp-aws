@@ -6,7 +6,8 @@ Wants=network-online.target
 [Service]
 WorkingDirectory=/opt/hdt
 Environment=AWS_DEFAULT_REGION=ap-northeast-1
-Environment=FRAMES_BUCKET=hdt-frames-ACCOUNT_ID
+# FRAMES_BUCKET など
+EnvironmentFile=/etc/hdt-worker.env
 Environment=MODELS_DIR=/opt/hdt/models ORT_THREADS=1 PROCS=2 TABLE=hdt PYTHONUNBUFFERED=1
 # 新しい Xeon（c7i・m7i）では、この 2 つで認識が約 4 倍速くなる（検出の結果は同じ）
 Environment=YOLOX_BACKEND=openvino YOLOX_RECT=1

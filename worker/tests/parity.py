@@ -9,9 +9,11 @@ BIN, ROOT, MODELS, VIDEO = sys.argv[1:5]
 sys.path[:0] = [ROOT + "/worker-python"]
 import yaml
 from aggregator.judges import make_judge
+from aggregator.head_tracker import HeadTracker
 from aggregator.simple_tracker import SimpleTracker
 
-PROD = '{"tracker":{"lost_seconds":2.4,"near_lost_seconds":0.5},"judge":{"type":"vote","edge":0.97}}'
+PROD = '{"tracker":{"mode":"head"},"judge":{"type":"track","edge":0.97}}'
+OLD = '{"tracker":{"lost_seconds":2.4,"near_lost_seconds":0.5},"judge":{"type":"vote","edge":0.97}}'
 MATRIX = ROOT + "/config/matrix.yaml"
 LINES = [{"id": "l1", "name": "線1", "line": [[0.5555, 0.5068], [0.1397, 1]]}, {"id": "l2", "name": "線2", "line": [[0.6522, 0.4482], [0.5873, 0.5377]]}]
 
@@ -20,7 +22,10 @@ def python_judge(scene):
     for section, values in json.loads(scene["override"] or "{}").items():
         agg[section] = {**agg.get(section, {}), **values}
     w, h = scene["w"], scene["h"]
-    tracker = SimpleTracker(**agg["tracker"], lines=scene["lines"], frame_size=(w, h))
+    if agg["tracker"].get("mode") == "head":
+        tracker = HeadTracker(scene["lines"], (w, h), **agg.get("head", {}))
+    else:
+        tracker = SimpleTracker(**agg["tracker"], lines=scene["lines"], frame_size=(w, h))
     judge = make_judge(scene["lines"], w, h, agg, None, None)
     out, last = [], 0
     for ts, dets in scene["frames"]:
@@ -58,7 +63,7 @@ def random_scene(seed):
             dets.append([[round(p["x"] - bh * .2, 1), round(top, 1), round(p["x"] + bh * .2, 1), round(top + bh, 1)], round(r.uniform(.15, .95), 3)])
         r.shuffle(dets)
         frames.append([ts, dets])
-    override = r.choice([PROD, PROD, PROD, "", '{"judge":{"type":"track"}}', '{"tracker":{"predict":true,"size_ratio":1.6},"judge":{"type":"vote"}}'])
+    override = r.choice([PROD, PROD, PROD, OLD, OLD, "", '{"judge":{"type":"track"}}', '{"tracker":{"predict":true,"size_ratio":1.6},"judge":{"type":"vote"}}'])
     return {"override": override, "lines": lines, "w": w, "h": h, "frames": frames}
 
 def compare_judge(scenes, label):

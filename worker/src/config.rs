@@ -23,6 +23,25 @@ impl Default for Tracker {
     }
 }
 
+/// 頭でつなぐ追跡（head.rs）の設定。aggregator.head。aggregator.tracker の mode を head にすると使う
+#[derive(Deserialize, Clone)]
+#[serde(default)]
+pub struct Head {
+    pub max_dist: f64,            // 同じ人とみなす、頭の位置のずれの上限（身長の何倍か）
+    pub size: f64,                // 大きさの違いを、どれだけ距離に足すか
+    pub cover: f64,               // 足元の幅のこの割合以上が覆われていたら、隠れたとみなす
+    pub lost_seconds: f64,
+    pub near_lost_seconds: f64,
+    pub predict_max_seconds: f64,
+    pub min_score: f64,           // 新しい人とみなすスコア
+    pub keep_score: f64,          // 追っている人につなぐスコア
+}
+impl Default for Head {
+    fn default() -> Self {
+        Self { max_dist: 0.6, size: 0.2, cover: 0.5, lost_seconds: 1.0, near_lost_seconds: 0.5, predict_max_seconds: 0.5, min_score: 0.25, keep_score: 0.2 }
+    }
+}
+
 #[derive(Deserialize, Clone)]
 #[serde(default)]
 pub struct Tiles {
@@ -73,6 +92,7 @@ impl Default for Track {
 #[derive(Clone)]
 pub struct Aggregator {
     pub tracker: Tracker,
+    pub head: Option<Head>, // あれば、頭でつなぐ追跡を使う
     pub tiles: Tiles,
     pub track: Track,
     pub kind: String,
@@ -95,6 +115,11 @@ pub fn load(yaml: &str, over: &str) -> Result<Aggregator> {
     let section = |name: &str| agg.get(name).cloned().unwrap_or_else(|| Value::Object(Default::default()));
     let (tracker, tiles, track): (Tracker, Tiles, Track) =
         (serde_json::from_value(section("tracker"))?, serde_json::from_value(section("tiles"))?, serde_json::from_value(section("track"))?);
+    let head = match section("tracker").get("mode").and_then(Value::as_str).unwrap_or("center") {
+        "center" => None,
+        "head" => Some(serde_json::from_value(section("head"))?),
+        other => bail!("追跡の種類 {other} はない"),
+    };
     let judge = section("judge");
     let kind = judge.get("type").and_then(Value::as_str).unwrap_or("tile").to_string();
     let foot = judge.get("foot").and_then(Value::as_str).unwrap_or("none");
@@ -104,5 +129,5 @@ pub fn load(yaml: &str, over: &str) -> Result<Aggregator> {
     if foot != "none" || tracker.assign != "greedy" || tracker.low_score > 0.0 {
         bail!("Rust 版は、foot・assign: optimal・low_score に対応していない");
     }
-    Ok(Aggregator { tracker, tiles, track, kind, edge: judge.get("edge").and_then(Value::as_f64).unwrap_or(0.0), vote_seconds: section("vote").get("vote_seconds").and_then(Value::as_f64).unwrap_or(2.0) })
+    Ok(Aggregator { tracker, head, tiles, track, kind, edge: judge.get("edge").and_then(Value::as_f64).unwrap_or(0.0), vote_seconds: section("vote").get("vote_seconds").and_then(Value::as_f64).unwrap_or(2.0) })
 }

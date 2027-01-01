@@ -1,5 +1,5 @@
 //! 1 台ぶんの状態を、検出の結果で進める（AWS を知らない計算だけ）。
-use crate::{config::Aggregator, judge::{Judge, Line}, tracker::Tracker};
+use crate::{config::Aggregator, head::HeadTracker, judge::{Judge, Line}, tracker::Tracker};
 use anyhow::Result;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ pub struct State {
     sig: String,
     tracker: Tracker,
     judge: Judge,
+    head: HeadTracker, // 最後に足した。前の版の状態は長さが足りず読めないので、追跡だけ最初からになる（累計は残る）
 }
 
 impl State {
@@ -67,7 +68,10 @@ pub fn advance(agg: &Aggregator, over: &str, lines: &serde_json::Value, state: &
         }
         let frame = (r.w as f64, r.h as f64);
         let t = r.ts_ms as f64 / 1000.0;
-        let tracks = state.tracker.update(&agg.tracker, &parsed, frame, &r.dets, t);
+        let tracks = match &agg.head {
+            Some(s) => state.head.update(s, &parsed, frame, &r.dets, t),
+            None => state.tracker.update(&agg.tracker, &parsed, frame, &r.dets, t),
+        };
         for (i, e) in state.judge.update(agg, &parsed, frame, t, &tracks).into_iter().enumerate() {
             totals.n_in += e.inward as i64;
             totals.n_out += !e.inward as i64;

@@ -6,7 +6,8 @@ mod aws;
 use anyhow::{Context, Result, anyhow};
 use aws::{Aws, imds, now_ms};
 use hdt_worker::{config::{self, Aggregator}, detect::{Detector, round_to}, frames, pipeline::{self, Record, State}};
-use std::{collections::VecDeque, env, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use std::{collections::{HashSet, VecDeque}, env, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use tokio::sync::Mutex;
 
 const MAX_FAILS: i64 = 5;
 
@@ -45,7 +46,12 @@ impl Ctx {
             Ok(None)
         }
         .await;
-        self.aws.give(camera, failed.as_ref().map(|f| (f.0.as_str(), f.1))).await?;
+        // ふだんは、札を返さずに期限切れを待つ（書き込みを減らす）。この端末の映像がまだ残っているときは、手の空いた
+        // ほかの EC2 が取れるように、すぐ返す（返さないと、たまった分を 1 台が抱え込む）
+        let more = matches!(&result, Ok(Some(done)) if keys.back() != Some(done));
+        if more || result.is_err() || failed.is_some() || lease.contains_key("failed") {
+            self.aws.give(camera, failed.as_ref().map(|f| (f.0.as_str(), f.1))).await?;
+        }
         result
     }
 
@@ -89,38 +95,67 @@ impl Ctx {
     }
 }
 
-async fn run(ctx: Ctx, mut detector: Detector, stop: Arc<AtomicBool>) {
+/// この EC2 の中で分け合う、処理待ちの一覧。S3 の一覧は 1 回ごとに料金がかかるので、まとめて 1 つだけ取る。
+#[derive(Default)]
+struct Board {
+    todo: Vec<(String, VecDeque<String>)>,
+    busy: HashSet<String>, // 処理中の端末
+    listed: Option<Instant>,
+}
+
+impl Board {
+    async fn next(&mut self, aws: &Aws, every: Duration) -> Result<Option<(String, VecDeque<String>)>> {
+        if self.listed.is_none_or(|t| t.elapsed() >= every) {
+            self.todo = aws.pending().await?;
+            self.todo.retain(|f| !self.busy.contains(&f.0));
+            self.listed = Some(Instant::now());
+        }
+        if self.todo.is_empty() {
+            return Ok(None);
+        }
+        let job = self.todo.remove(0);
+        self.busy.insert(job.0.clone());
+        Ok(Some(job))
+    }
+
+    /// 処理し終えた。done は処理したキー。残りがあれば後ろに回して、ほかの端末を先にする。
+    /// done がなければ、ほかの EC2 が担当中か失敗なので、次の一覧でまた見る
+    fn finish(&mut self, camera: String, mut keys: VecDeque<String>, done: Option<String>) {
+        self.busy.remove(&camera);
+        let Some(done) = done else { return };
+        while keys.pop_front().is_some_and(|k| k != done) {}
+        if !keys.is_empty() {
+            self.todo.push((camera, keys));
+        }
+    }
+}
+
+async fn run(ctx: Ctx, mut detector: Detector, board: Arc<Mutex<Board>>, stop: Arc<AtomicBool>) {
     println!("ready");
     if let Err(e) = ctx.aws.report_ready().await {
         println!("起動の記録に失敗 {e:?}");
     }
-    let list_sec = Duration::from_secs_f64(var("LIST_SEC", "3").parse().unwrap_or(3.0));
-    let (mut todo, mut listed): (Vec<(String, VecDeque<String>)>, Option<Instant>) = (vec![], None);
+    let every = Duration::from_secs_f64(var("LIST_SEC", "5").parse().unwrap_or(5.0));
     while !stop.load(Ordering::Relaxed) {
-        let step: Result<()> = async {
-            if listed.is_none_or(|t| t.elapsed() >= list_sec) {
-                todo = ctx.aws.pending().await?;
-                listed = Some(Instant::now());
+        let job = board.lock().await.next(&ctx.aws, every).await;
+        let result = match job {
+            Ok(Some((camera, keys))) => {
+                let done = ctx.work(&mut detector, &camera, &keys).await;
+                let (done, result) = match done {
+                    Ok(d) => (d, Ok(())),
+                    Err(e) => (None, Err(e)),
+                };
+                board.lock().await.finish(camera, keys, done);
+                result
             }
-            while !todo.is_empty() {
-                let (camera, mut keys) = todo.remove(0);
-                if let Some(key) = ctx.work(&mut detector, &camera, &keys).await? {
-                    while keys.pop_front().is_some_and(|k| k != key) {}
-                    if !keys.is_empty() {
-                        todo.push((camera, keys)); // 後ろに回して、ほかの端末を先にする
-                    }
-                    return Ok(());
-                }
-                // ほかのワーカーが担当中。次の一覧でまた見る
+            Ok(None) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(())
             }
-            let rest = listed.map_or(Duration::ZERO, |t| list_sec.saturating_sub(t.elapsed()));
-            tokio::time::sleep(rest.max(Duration::from_millis(50))).await;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = step {
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
             println!("S3 か DynamoDB に失敗 {}", format!("{e:?}").chars().take(300).collect::<String>());
-            todo.clear();
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
@@ -136,6 +171,7 @@ async fn main() -> Result<()> {
     let instance = imds("instance-id").await.unwrap_or_else(|| "local".into());
     let cfg = aws::load_config().await;
     let stop = Arc::new(AtomicBool::new(false));
+    let board = Arc::new(Mutex::new(Board::default()));
     let workers: Vec<_> = (0..procs)
         .map(|i| {
             let bucket = env::var("FRAMES_BUCKET").expect("FRAMES_BUCKET");
@@ -143,11 +179,11 @@ async fn main() -> Result<()> {
                 aws: Aws::new(&cfg, var("TABLE", "hdt"), bucket, format!("{instance}#{i}")),
                 stale_ms: var("STALE_MS", "2700000").parse().unwrap_or(2_700_000), over: over.clone(), agg: agg.clone(),
             };
-            let (stop, model, handle) = (stop.clone(), model.clone(), tokio::runtime::Handle::current());
+            let (stop, board, model, handle) = (stop.clone(), board.clone(), model.clone(), tokio::runtime::Handle::current());
             // 検出は CPU を使い続けるので、1 つずつ別のスレッドで動かす
             std::thread::spawn(move || -> Result<()> {
                 let detector = Detector::new(&model, min_score)?;
-                handle.block_on(run(ctx, detector, stop));
+                handle.block_on(run(ctx, detector, board, stop));
                 Ok(())
             })
         })

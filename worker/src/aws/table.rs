@@ -34,15 +34,23 @@ impl Aws {
         })
     }
 
-    /// 状態と通過をまとめて書く。読んだあとに別のワーカーが書いていたら失敗する（二重に数えない）
+    /// 状態と通過をまとめて書く（まとめて書くと料金が 2 倍なので、通過がなければ状態だけを書く）。読んだあとに別のワーカーが書いていたら失敗する（二重に数えない）
     pub async fn save(&self, camera: &str, row: Row, totals: &Totals, blob: Vec<u8>, crossings: &[Crossing]) -> Result<()> {
+        const SAME: &str = "last_ts = :old";
+        const NEW: &str = "attribute_not_exists(pk)";
         let mut put = Put::builder().table_name(&self.table).item("pk", s(camera)).item("sk", s("state")).item("rs", A::B(Blob::new(blob)))
             .item("n_in", n(totals.n_in)).item("n_out", n(totals.n_out)).item("frames", n(totals.frames)).item("last_ts", n(totals.last_ts)).item("lag_max", n(totals.lag_max));
         put = match row.seen {
-            Some(old) => put.condition_expression("last_ts = :old").expression_attribute_values(":old", old),
-            None => put.condition_expression("attribute_not_exists(pk)"),
+            Some(old) => put.condition_expression(SAME).expression_attribute_values(":old", old),
+            None => put.condition_expression(NEW),
         };
-        let mut writes = vec![TransactWriteItem::builder().put(put.build()?).build()];
+        let put = put.build()?;
+        if crossings.is_empty() {
+            self.ddb.put_item().table_name(&self.table).set_item(Some(put.item)).set_condition_expression(put.condition_expression)
+                .set_expression_attribute_values(put.expression_attribute_values).send().await?;
+            return Ok(());
+        }
+        let mut writes = vec![TransactWriteItem::builder().put(put).build()];
         for c in crossings {
             let data = serde_json::json!({"ts_ms": c.ts_ms, "dir": c.dir, "track_id": c.track_id, "line": c.line});
             let put = Put::builder().table_name(&self.table).item("pk", s(camera)).item("sk", s(&c.key)).item("data", s(data.to_string())).build()?;
