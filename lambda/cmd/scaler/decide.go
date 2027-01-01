@@ -7,6 +7,10 @@ type State struct {
 	LowSince   int64 `json:"low_since"`
 	ShortSince int64 `json:"short_since"`
 	Closed     bool  `json:"closed"`
+	// 障害の見張り（watch.go）
+	Seen      map[string]int64 `json:"seen,omitempty"`       // EC2 ごとの、動き始めたのに気づいた時刻
+	Avoid     map[string]int64 `json:"avoid,omitempty"`      // 避けている AZ と、その期限
+	DownSince int64            `json:"down_since,omitempty"` // 誰も処理できなくなった時刻
 	// 監視ツール（../monitor）に見せるための設定。判断には使わない
 	Max       int   `json:"max"`
 	StopBytes int64 `json:"stop_bytes"`
@@ -17,14 +21,15 @@ type State struct {
 type Limits struct {
 	Max       int   // EC2 の上限
 	PerWorker int   // EC2 1 台で受け持つ端末の数。実力は毎秒 約 90 枚（18 台ぶん）。起動中にたまった分を追いつく余裕を見て 10 台で割る
-	Grace     int64 // 余っている状態がこれだけ続いたら減らす（秒）
+	Shrink    int64 // 余っている状態がこれだけ続いたら、1 台までは減らす（秒）
+	Grace     int64 // 端末が 1 台もない状態がこれだけ続いたら、最後の 1 台も消す（秒）
 	StopBytes int64
 	StopCount int
 }
 
-// backlog は 1 台あたりのたまり（1 つ = 5 秒ぶん、1 台で毎秒 約 3.6 個）。これより多ければ増やす。
-// 10 台ぶんが起動を 1 分待つと 120 個ほどたまるが、1 台で追いつけるので、それより多くする。
-const backlog = 150
+// backlog は 1 台あたりのたまり（1 つ = 15 秒ぶん、1 台で毎秒 約 1 個）。これより多ければ増やす。
+// 10 台ぶんが起動を 1 分待つと 40 個ほどたまるが、1 台で追いつけるので、それより多くする。
+const backlog = 50
 
 // decide は、欲しい台数（Target）を決めた次の状態を返す。AWS を触らない計算だけ。
 func (l Limits) decide(now int64, phones, queued, running int, s State) State {
@@ -36,6 +41,10 @@ func (l Limits) decide(now int64, phones, queued, running int, s State) State {
 	if s.Target > 0 && running >= s.Target && queued > backlog*s.Target && now-s.GrownAt > 60 {
 		need = max(need, s.Target+1)
 	}
+	// ふだん残っているのは、1 端末につき 1〜2 個まで。それより多い間は、追いつくまで減らさない
+	if queued > 2*phones && phones > 0 {
+		need = max(need, s.Target)
+	}
 	need = min(need, l.Max)
 	switch {
 	case need > s.Target:
@@ -44,8 +53,13 @@ func (l Limits) decide(now int64, phones, queued, running int, s State) State {
 		s.LowSince = 0
 	case s.LowSince == 0:
 		s.LowSince = now
-	case now-s.LowSince >= l.Grace:
-		s.Target, s.LowSince = need, 0
+	case need == 0 && now-s.LowSince >= l.Grace:
+		s.Target, s.LowSince = 0, 0
+	case s.Target > max(need, 1) && now-s.LowSince >= l.Shrink:
+		s.Target = max(need, 1)
+		if need > 0 {
+			s.LowSince = 0
+		}
 	}
 	return s
 }

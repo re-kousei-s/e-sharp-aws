@@ -6,10 +6,15 @@
 //
 //	数える端末がある → EC2 を起動する（20 秒ほど）
 //	増やす           → すぐ（端末の数と、S3 のたまり具合で決める）
-//	減らす・止める   → 余っている状態が GRACE_SEC 続いてから
+//	減らす           → 余っている状態が SHRINK_SEC 続いたら、1 台を残して減らす
+//	0 台にする       → 端末が 1 台もない状態が GRACE_SEC 続いたら、最後の 1 台も消す（EC2 は停止ではなく削除）
+//	落ちたとき       → 必要な台数と実際を毎回比べ、足りない分を補う
 //
 // S3 の見張り：たまりが STOP_MB か STOP_COUNT を超えたら、API Gateway の受付（POST /frames）だけを止める（スマホには 429 が返り、
 // 手元にためて送り直す）。どちらも半分を下回ったら、自動で再開する。端末の一覧や管理画面は止めない。
+//
+// 障害の見張り（watch.go）：動いているのに映像を処理していない EC2 は入れ替え、その AZ を 15 分避けて、ほかの AZ に立てる。
+// 誰も処理できない状態が DOWN_SEC 続いたら、受付を止める。処理が戻れば、自動で再開する。
 //
 // スポットで立てるのが基本。SPOT_WAIT_SEC たっても足りなければ、足りない分をオンデマンドで立てる。
 // DynamoDB：pk=_scaler sk=state（前回の判断）/ pk=_devices・pk=端末ID sk=config（読むだけ）/ pk=_workers（起動の記録。0 台で消す）
@@ -21,6 +26,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-lambda-go/lambda"
@@ -48,7 +55,8 @@ type scaler struct {
 	bucket, spot, ondemand string
 	api, stage             string
 	rate, burst            string // 受付のふだんの上限（1 秒あたりの回数・瞬間の回数）
-	spotWait               int64
+	spotWait, downSec      int64
+	subnets                map[string]string // AZ → サブネット
 }
 
 // result は、ログと手動で呼んだときに見るもの。
@@ -83,26 +91,68 @@ func (a *scaler) phones(ctx context.Context, now int64) (int, error) {
 	return n, nil
 }
 
-// measure は S3 にたまった（バイト数, 個数）。受付を止める量を超えたと分かったら、そこで数えるのをやめる。
-func (a *scaler) measure(ctx context.Context) (size int64, count int, err error) {
+// measure は S3 にたまった（バイト数, 個数）と、端末ごとの一番古いものが届いた時刻。受付を止める量を超えたと分かったら、そこで数えるのをやめる。
+func (a *scaler) measure(ctx context.Context) (size int64, count int, oldest map[string]int64, err error) {
+	oldest = map[string]int64{}
 	for pages := s3.NewListObjectsV2Paginator(a.s3, &s3.ListObjectsV2Input{Bucket: &a.bucket}); pages.HasMorePages(); {
 		page, err := pages.NextPage(ctx)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 		for _, o := range page.Contents {
 			size, count = size+aws.ToInt64(o.Size), count+1
+			if part := strings.Split(aws.ToString(o.Key), "/"); len(part) == 3 && o.LastModified != nil { // q/端末ID/端末ID-時刻
+				if at, ok := oldest[part[1]]; !ok || o.LastModified.Unix() < at {
+					oldest[part[1]] = o.LastModified.Unix()
+				}
+			}
 		}
 		if size >= a.StopBytes || count >= a.StopCount {
 			break
 		}
 	}
-	return size, count, nil
+	return size, count, oldest, nil
+}
+
+// leases は、端末ごとの「処理中」の札。
+func (a *scaler) leases(ctx context.Context) (map[string]lease, error) {
+	rows, err := a.table.All(ctx, "_leases", "")
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]lease{}
+	for _, r := range rows {
+		instance, _, _ := strings.Cut(db.Str(r, "owner"), "#")
+		out[db.Str(r, "sk")] = lease{instance, int64(db.Float(r, "until"))}
+	}
+	return out, nil
+}
+
+// place は、EC2 を立てる AZ を切り替える。
+func (a *scaler) place(ctx context.Context, groups map[string]astypes.AutoScalingGroup, zones []string) error {
+	var ids []string
+	for _, z := range zones {
+		ids = append(ids, a.subnets[z])
+	}
+	slices.Sort(ids)
+	for name, g := range groups {
+		now := strings.Split(aws.ToString(g.VPCZoneIdentifier), ",")
+		slices.Sort(now)
+		if slices.Equal(now, ids) {
+			continue
+		}
+		if _, err := a.asg.UpdateAutoScalingGroup(ctx, &autoscaling.UpdateAutoScalingGroupInput{AutoScalingGroupName: &name,
+			VPCZoneIdentifier: aws.String(strings.Join(ids, ","))}); err != nil {
+			return err
+		}
+		fmt.Println("使う AZ を変えた", name, zones)
+	}
+	return nil
 }
 
 // gate は受付を止める・再開する。変わった後の状態を返す（失敗したら元のまま返し、次の回でやり直す。台数の管理は止めない）。
-func (a *scaler) gate(ctx context.Context, size int64, count int, closed bool) bool {
-	want := a.shouldClose(size, count, closed)
+func (a *scaler) gate(ctx context.Context, size int64, count int, down, closed bool) bool {
+	want := down || a.shouldClose(size, count, closed)
 	if want == closed {
 		return closed
 	}
@@ -176,7 +226,7 @@ func (a *scaler) patrol(ctx context.Context) (*result, error) {
 		}
 	}
 	version := db.Int(item, "version")
-	size, queued, err := a.measure(ctx)
+	size, queued, oldest, err := a.measure(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -185,12 +235,14 @@ func (a *scaler) patrol(ctx context.Context) (*result, error) {
 		return nil, err
 	}
 	alive, running := map[string]int{}, 0
+	var workers []worker
 	for name, g := range groups {
 		alive[name] = 0
 		for _, i := range g.Instances {
 			if i.LifecycleState == astypes.LifecycleStateInService {
 				alive[name]++
 				running++
+				workers = append(workers, worker{aws.ToString(i.InstanceId), aws.ToString(i.AvailabilityZone)})
 			}
 		}
 	}
@@ -199,6 +251,12 @@ func (a *scaler) patrol(ctx context.Context) (*result, error) {
 		return nil, err
 	}
 	s = a.decide(now, phones, queued, running, s)
+	zones, stuck := zoneNames(a.subnets), []string(nil)
+	leases, err := a.leases(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s, stuck = s.watch(now, workers, oldest, leases, zones)
 	s.Max, s.StopBytes, s.StopCount = a.Max, a.StopBytes, a.StopCount
 
 	// スポットが足りない状態が続いたら、足りない分だけオンデマンド。スポットが戻ったら、オンデマンドを減らす
@@ -212,7 +270,7 @@ func (a *scaler) patrol(ctx context.Context) (*result, error) {
 		want[a.ondemand] = s.Target - alive[a.spot]
 	}
 
-	s.Closed = a.gate(ctx, size, queued, s.Closed)
+	s.Closed = a.gate(ctx, size, queued, s.DownSince > 0 && now-s.DownSince >= a.downSec, s.Closed)
 	data, err := json.Marshal(s)
 	if err != nil {
 		return nil, err
@@ -223,6 +281,17 @@ func (a *scaler) patrol(ctx context.Context) (*result, error) {
 		ConditionExpression:       aws.String("attribute_not_exists(version) OR version = :v"),
 		ExpressionAttributeValues: db.Item{":v": db.N(version)}}); err != nil {
 		return nil, err
+	}
+	if len(zones) > 0 { // 先に AZ を切り替える。代わりが同じところに立たないように
+		if err := a.place(ctx, groups, s.open(zones)); err != nil {
+			return nil, err
+		}
+	}
+	for _, id := range stuck {
+		fmt.Println("処理していない EC2 を入れ替える", id)
+		if _, err := a.replace(ctx, id); err != nil {
+			return nil, err
+		}
 	}
 	for name, n := range want {
 		if int(aws.ToInt32(groups[name].DesiredCapacity)) == n {
@@ -278,13 +347,19 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	subnets := map[string]string{}
+	for _, x := range strings.Split(db.Env("SUBNETS", ""), ",") { // ap-northeast-1a=subnet-xxx,…
+		if zone, id, ok := strings.Cut(x, "="); ok {
+			subnets[zone] = id
+		}
+	}
 	a := &scaler{
-		Limits: Limits{Max: db.EnvInt("MAX_WORKERS", 4), PerWorker: db.EnvInt("PHONES_PER_WORKER", 10), Grace: int64(db.EnvInt("GRACE_SEC", 600)),
+		Limits: Limits{Max: db.EnvInt("MAX_WORKERS", 4), PerWorker: db.EnvInt("PHONES_PER_WORKER", 10), Shrink: int64(db.EnvInt("SHRINK_SEC", 120)), Grace: int64(db.EnvInt("GRACE_SEC", 600)),
 			StopBytes: int64(db.EnvInt("STOP_MB", 5000)) * 1e6, StopCount: db.EnvInt("STOP_COUNT", 20000)},
 		table: db.New(cfg), s3: s3.NewFromConfig(cfg), asg: autoscaling.NewFromConfig(cfg), gw: apigateway.NewFromConfig(cfg),
 		bucket: db.Must("FRAMES_BUCKET"), spot: db.Must("ASG_SPOT"), ondemand: db.Must("ASG_ONDEMAND"),
 		api: db.Must("API_ID"), stage: db.Env("STAGE", "v1"), rate: db.Env("RATE", "100"), burst: db.Env("BURST", "50"),
-		spotWait: int64(db.EnvInt("SPOT_WAIT_SEC", 180)),
+		spotWait: int64(db.EnvInt("SPOT_WAIT_SEC", 180)), downSec: int64(db.EnvInt("DOWN_SEC", 600)), subnets: subnets,
 	}
 	lambda.Start(a.handle)
 }
