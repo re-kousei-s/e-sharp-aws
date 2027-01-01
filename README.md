@@ -1,4 +1,4 @@
-# hdt-aws：人の通過（IN/OUT）を数える仕組みの AWS 側
+# e-sharp-aws：人の通過（IN/OUT）を数える仕組みの AWS 側
 
 スマホ → API Gateway → S3 → EC2（プライベートサブネット、スポット） → DynamoDB。EC2 の台数は Lambda `hdt-scaler` が決める。
 
