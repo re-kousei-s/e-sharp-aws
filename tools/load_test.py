@@ -1,10 +1,10 @@
-"""N 台ぶんの端末を同時に真似て、H.264（5 秒ずつ）を実時間で送り、判定まで届いた枚数と遅れを測る。引数：台数 動画の周回数 終わってから待つ秒数"""
+"""N 台ぶんの端末を同時に真似て、H.264（15 秒ずつ）を実時間で送り、判定まで届いた枚数と遅れを測る。引数：台数 動画の周回数 終わってから待つ秒数"""
 import base64, json, os, sys, threading, time, urllib.request, urllib.error
 import cv2, av
 from fractions import Fraction
 
 env = dict(l.strip().split("=", 1) for l in open("/env") if "=" in l)
-ADMIN = "https://ADMIN_URL_ID.lambda-url.ap-northeast-1.on.aws"
+ADMIN = env["HDT_ADMIN_URL"].rstrip("/")
 LINES = [{"name": "線1", "line": [[0.5555, 0.5068], [0.1397, 1]]}, {"name": "線2", "line": [[0.6522, 0.4482], [0.5873, 0.5377]]}]
 
 def call(url, method="GET", body=None, headers=None, raw=False):
@@ -34,7 +34,7 @@ def encode(fr):
     for p in c.encode(None): out += bytes(p)
     return base64.b64encode(out).decode()
 
-cap = cv2.VideoCapture("/v/hard_in12_out12.mp4")
+cap = cv2.VideoCapture(os.environ.get("VIDEO", "/video.mp4"))
 step = max(1, round(cap.get(cv2.CAP_PROP_FPS) / 5))
 raw, i = [], 0
 while True:
@@ -42,16 +42,16 @@ while True:
     if not ok: break
     if i % step == 0: raw.append(cv2.resize(f, (640, 360), interpolation=cv2.INTER_AREA))
     i += 1
-G = 25
+G = 75   # 送信ページと同じ 15 秒ぶん
 groups = [(encode(raw[a:a + G]), len(raw[a:a + G])) for a in range(0, len(raw), G)]
 frames = raw
 print(f"frames={len(raw)} groups={len(groups)} avg_b64={sum(len(g[0]) for g in groups)/len(groups)/1000:.0f}KB", flush=True)
 
-def poll(cam, stop, stats):   # 実際の送信ページと同じ、3 秒ごとの問い合わせ
+def poll(cam, stop, stats):   # 実際の送信ページと同じ、10 秒ごとの問い合わせ
     while not stop.is_set():
         try: call(ADMIN + "/device/poll?camera_id=" + cam, headers={"x-device-token": env["HDT_TOKEN"]})
         except Exception as e: stats["poll_err"] = stats.get("poll_err", 0) + 1
-        stop.wait(3)
+        stop.wait(10)
 
 def send(cam, delay, loops, stats):
     time.sleep(delay)
@@ -79,7 +79,7 @@ def run(n, loops, wait):
     stats = {c: {"sent": 0, "errors": [], "post_ms": []} for c in cams}
     stop = threading.Event(); t0 = time.time()
     polls = [threading.Thread(target=poll, args=(c, stop, stats[c])) for c in cams]
-    threads = [threading.Thread(target=send, args=(c, 5 * k / n, loops, stats[c])) for k, c in enumerate(cams)]
+    threads = [threading.Thread(target=send, args=(c, 15 * k / n, loops, stats[c])) for k, c in enumerate(cams)]
     for t in polls: t.start()
     if PRE:   # 認識 OFF のままつないでおき、あとで ON にする（設置 → 認識を開始、の流れ）
         time.sleep(PRE)

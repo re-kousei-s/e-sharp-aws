@@ -95,19 +95,20 @@
   </section>
 </main>
 
+<script src="config.js"></script>
 <script>
 "use strict";
-const API = "https://API_ID.execute-api.ap-northeast-1.amazonaws.com/v1/frames";
-const CAMERAS = "https://API_ID.execute-api.ap-northeast-1.amazonaws.com/v1/cameras";   // 端末の一覧
-const ADMIN = "https://ADMIN_URL_ID.lambda-url.ap-northeast-1.on.aws/";   // 管理の Lambda（累計・認識の ON/OFF・静止画・ライブ）
-const FPS = 5, LONG_SIDE = 640, QUALITY = 0.8, BATCH = 5;
-const GROUP = 25, BITRATE = 500_000;   // H.264 は 5 秒ぶんを 1 つにまとめる
+// 接続先は config.js（Terraform が書く）から読む。api：映像の送り先、cameras：端末の一覧、admin：管理の Lambda（累計・認識の ON/OFF・静止画・ライブ）
+const { api: API, cameras: CAMERAS, admin: ADMIN } = window.HDT;
+const FPS = 5, LONG_SIDE = 640, QUALITY = 0.8, BATCH = 50;
+const GROUP = 75, BITRATE = 500_000;   // H.264 は 15 秒ぶんを 1 つにまとめる（料金は送る回数で決まる）
+const POLL_MS = 10000;   // サーバーへの問い合わせの間隔
 const MAX_AGE_MS = 120000;   // 通信が切れている間はためておき、これより古いものは送らない
 
 const $ = (id) => document.getElementById(id);
 const canvas = document.createElement("canvas");
 let running = false, session = 0, stream = null, wakeLock = null, clockOffset = 0;
-let h264 = false, encoder = null, group = null;   // group = いま圧縮中の 5 秒 { ts, parts, w, h }
+let h264 = false, encoder = null, group = null, groupSize = GROUP;   // group = いま圧縮中の 15 秒 { ts, parts, w, h }
 let queue = [], sent = 0, dropped = 0, lastPostMs = 0, error = "";
 let recognize = false, live = null;   // live = { sid, pc, answered }
 let fileUrl = null, relayTimer = 0;   // サンプル動画を流すとき
@@ -267,7 +268,7 @@ async function add(frame, w, h, ts) {
   encoder.encode(frame, { keyFrame: group.ts.length === 0 });
   frame.close();
   group.ts.push(ts);
-  if (group.ts.length >= GROUP) await closeGroup();
+  if (group.ts.length >= groupSize) { groupSize = GROUP; await closeGroup(); }
 }
 let encoding = null;   // 圧縮の結果を入れる束（閉じている途中も指す）
 
@@ -307,7 +308,7 @@ async function sendLoop() {
         headers: { "content-type": "application/json", "x-device-token": $("token").value.trim(),
                    "x-camera-id": camera, "x-batch-id": `${camera}-${g.ts}` },
         body: g.body,
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(60000),
       });
       if (!res.ok) throw new Error(`送信に失敗 (${res.status})`);
       queue.shift();
@@ -371,6 +372,7 @@ async function follow(enabled) {
     } else v.pause();
   }
   if (running && mine === session) {
+    groupSize = 15 + Math.floor(Math.random() * (GROUP - 15));   // 一斉に始めた端末の送信が重ならないよう、最初の束の長さをばらす
     recognize = enabled;   // 頭出しが終わってから撮り始める
     startedAt = serverNow();
     error = "";
@@ -398,8 +400,8 @@ function showBanner() {
   else if (running && !recognize) [tone, text] = ["wait", "停止中：管理画面の「開始」を待っています"];
   else if (running) {
     const age = Math.max(0, Math.round((serverNow() - lastTs) / 1000));
-    if (lastTs >= startedAt) [tone, text] = age < 30 ? ["ok", `認識中（${age} 秒前の映像まで処理済み）`] : ["bad", `認識が遅れています（最後の結果は ${age} 秒前の映像）`];
-    else if (serverNow() - startedAt < 60000) [tone, text] = ["wait", "開始しました：認識の準備中（最初の結果まで 30 秒ほど）"];
+    if (lastTs >= startedAt) [tone, text] = age < 60 ? ["ok", `認識中（${age} 秒前の映像まで処理済み）`] : ["bad", `認識が遅れています（最後の結果は ${age} 秒前の映像）`];
+    else if (serverNow() - startedAt < 90000) [tone, text] = ["wait", "開始しました：認識の準備中（最初の結果まで 1 分ほど）"];
     else [tone, text] = ["bad", "映像を送っていますが、認識の結果がまだ返りません"];
   }
   $("banner").textContent = text;
@@ -409,7 +411,7 @@ function showBanner() {
 async function statusLoop() {
   const mine = session;   // 端末を選び直したら、前の分は終わる
   while (running && mine === session) {
-    let wait = 3000;
+    let wait = POLL_MS;
     try {
       const s = await poll();
       if (!running || mine !== session) break;
@@ -419,7 +421,7 @@ async function statusLoop() {
       await follow(s.enabled);
       if (s.snap && $("video").videoWidth) await admin("device/snapshot", { camera_id: $("camera").value, jpeg: snapshot() });
       try { await handleLive(s.live); } catch (e) { closeLive(); throw e; }
-      if (s.live && !live?.answered) wait = 1000;
+      if (s.live) wait = live?.answered ? 3000 : 1000;
     } catch (e) { error = e.message; showBanner(); }
     await sleep(wait);
   }

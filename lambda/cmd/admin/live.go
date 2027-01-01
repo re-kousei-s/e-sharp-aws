@@ -103,7 +103,7 @@ func (a *app) devicePoll(ctx context.Context, q query, _ body) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if nowMS()-db.Int(item, "last_seen") > 10000 {
+	if nowMS()-db.Int(item, "last_seen") > 8000 { // 端末は 10 秒ごとに問い合わせる
 		if err := a.setTime(ctx, id, "last_seen"); err != nil {
 			return nil, err
 		}
