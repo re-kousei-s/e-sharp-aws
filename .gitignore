@@ -1,0 +1,9 @@
+.env
+*.pem
+*.zip
+*.onnx
+models/
+target/
+__pycache__/
+*.pyc
+credentials

@@ -1,0 +1,23 @@
+# 監視ツール。docker compose up -d --build で動かし、http://localhost:18100 を開く（このサーバーの中からだけ。外には出さない）
+# 鍵は、見るだけの IAM ユーザー hdt-monitor のもの。~/.config/hdt-monitor/credentials に置く（リポジトリには入れない）
+name: hdt-monitor
+services:
+  monitor:
+    build: .
+    restart: unless-stopped
+    user: "1000:1000"      # 鍵のファイル（自分だけが読める）の持ち主と同じ番号
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m
+    cpus: 1.5
+    ports: ["127.0.0.1:18100:18100"]
+    volumes: ["${HOME}/.config/hdt-monitor:/aws:ro"]
+    environment:
+      LISTEN: ":18100"
+      HOME: /tmp
+      AWS_REGION: ap-northeast-1
+      AWS_SHARED_CREDENTIALS_FILE: /aws/credentials
+      AWS_EC2_METADATA_DISABLED: "true"
+    logging: {driver: json-file, options: {max-size: 5m, max-file: "2"}}

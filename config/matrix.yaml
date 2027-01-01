@@ -1,0 +1,118 @@
+# 検証条件（Stage 0：PCでのオフライン比較）
+# 検出（edge-device / server-model）と、追跡・判定（aggregator）は別々に回る。
+# 検出側の条件（モデル・分割・間引き）を変えたら検出からやり直し、
+# 追跡・線の条件（aggregator 以下）だけを変えたなら aggregator からやり直せばよい。
+
+# 送信メッセージの ts の起点（動画の0秒がこの時刻になる）
+ts_base: "2026-10-07T10:00:00+09:00"
+
+# 動画は data/videos/ 以下に置く。line は画面に対する割合 [x, y]（0〜1）で、始点→終点。
+# IN/OUT の向きは `aggregator/preview.py` で出る画像の矢印で確認する（矢印の向きに越えたら IN）。
+videos:
+  - id: sample_people_walking
+    file: samples/people-walking.mp4
+    camera_id: SAMPLE-1
+    floor: 1
+    line: [[0.0, 0.5], [1.0, 0.5]]
+    scene: sample        # stair_narrow / stair_wide / ev_hall など
+    crowd: normal        # empty / normal / crowded
+
+sampling:
+  # 1秒あたりの枚数。本番は 1〜2fps 想定、端末に余裕があれば 3〜5fps。
+  # 0 = 全フレーム（上限の参考。RF-DETR は CPU で1枚0.7〜数秒かかるので長い動画では重い）
+  fps: [1, 2, 3, 5]
+
+tiling:
+  modes: [none, 2x2, line]   # none / RxC（例 2x2）/ line（線の周りだけ切り出す）
+  overlap: 0.15              # RxC のとき、隣のタイルと重ねる割合
+  line_margin: 0.2           # line のとき、線の外側に足す余白（画面の縦横に対する割合）
+
+detector:
+  # 端末から送る最低スコア。ByteTrack は低スコアの検出も使うので低めに送り、
+  # 実際の閾値は aggregator のトラッカー設定で振る（再推論が不要になる）
+  min_score: 0.1
+
+# 系統B：エッジ端末役（MediaPipe）
+edge:
+  models: [ssd_mobilenet_v2_fp32, efficientdet_lite0_int8, efficientdet_lite2_int8]
+
+# 系統A：サーバー検出（RF-DETR、画像送信案のベースライン）
+server:
+  models: [rfdetr_nano, rfdetr_small, rfdetr_medium]
+
+# ② 追跡 と ③ 判定（シンプル版。前の判定・追跡と、その設定は _unused/backup/judge_v1/ にある）
+aggregator:
+  # ② 追跡：前のフレームの人と、今回の枠を、中心どうしの距離だけでつなぐ（worker/aggregator/simple_tracker.py）
+  tracker:
+    max_dist: 1.2       # 同じ人とみなす距離の上限（その人の枠の高さの何倍か）。3fps だと、1 フレームで 0.3〜0.5 倍くらい動く。0.8 だと、追跡が切れやすかった
+    lost_seconds: 1.0   # 見えなくなってから、同じ ID で待つ秒数
+    min_score: 0.25     # これより低いスコアの枠は、使わない（暗い扉の中から出てくる人は 0.25〜0.4 くらい）
+    near_lost_seconds: 0  # 線のそばで見えなくなった人だけ、待つ秒数をこれにする（0＝使わない。vote なら 0.5 がおすすめ。扉に入った人と出てきた人の取り違えが減る。0.4 以下は、5fps で 1〜2 コマ抜けただけで切れ、数えすぎが増える。tile では、数えすぎが増えた）
+    predict: false      # true：前の 2 回の位置から速さを出し、今の位置を予想してつなぐ（最難関動画で、vote と組むと在室のずれが最小だった）
+    size_ratio: 0       # 枠の高さがこの倍より変わる組はつながない（0＝使わない。1.5 では、隠れて縮んだ人が別人になり、数えすぎが増えた）
+    assign: greedy      # greedy（近い組から順）/ optimal（距離の合計が最小。最難関動画では、少し悪かった）
+  # ③ 判定：線の両側に、タイルを 3 列ずつ自動で並べ、足元が踏んだ列の並びだけで決める（worker/aggregator/tile_judge.py の先頭に、決まりの説明）
+  tiles:
+    rows: 3             # 片側の列の数（扉の前・近く・遠く）
+    cols: 4             # 線に沿って、何枚に分けるか（画面に描くだけ。判定には使わない）
+    depth: 0.06         # 1 列の奥行き（画面の高さに対する割合）
+    gap: 0.01           # 線のすぐそばの、タイルを置かない帯（画面の高さに対する割合）。広げると IN を落とす（扉から出てくる人は、線をわずかに越えたところで写り始める）
+    extend: 0.25        # 線の両端より、外へ並べる長さ（線の長さに対する割合）
+    vanish_seconds: 0.4 # 決まり 2：「近く → 扉の前」と来て、この秒数（3fps で 2 コマ）見えなければ、扉に入った
+    appear_row: 1       # 決まり 3：扉の前（線のそば）で現れた人が、この列（0＝扉の前、1＝近く）まで離れたら、扉から出てきたとみなす
+    born_row: 1         # 決まり 3：この列（0＝扉の前、1＝近く）までで初めて見えた人を、扉から出てきたかもしれない人とする（暗い扉の前では、検出されないことがある）
+    hold_seconds: 2.0   # 決まり 1：越えた先が「扉の前」のときは仮の通過。この秒数とどまったら確定（近くへ進む・消えるでも確定。引き返したら数えない）
+    shrink: 0.8         # 守り：枠が、直前のコマのこの倍より小さく、下から縮んだコマ（足元が隠れた）は、使わない
+    shrink_top: 0.1     #   上の端の動きが、枠の高さのこの倍以内なら「下から縮んだ」とみなす（扉へ入って全体が小さくなる人は、使う）
+    same_seconds: 2.0   # 守り：同じ人・同じ向きの通過は、線が違っても、この秒数に 1 回だけ（近くに引いた線のタイルが重なっても、2 回数えない）
+    forget_seconds: 10  # この秒数見えない人の、踏んだタイルを忘れる
+  # ③ 判定の選び方（worker/aggregator/judges.py）。cameras.yaml の端末に judge: {type: …, foot: …} を書くと、その端末だけ変えられる
+  judge:
+    type: tile          # tile（タイル判定・aggregator.tiles）/ track（軌跡の判定・aggregator.track）
+    edge: 0             # 枠の下の端が、画面の高さのこの割合以上の人（画面の下で足元が切れた人）を、判定に使わない（0＝使わない。0.97 で、数えすぎが大きく減った）
+    foot: none          # 判定の前に足元を直す：none / head（頭から身長を予想）/ median（直近のコマの中央値）/ head+median
+  # ③ 判定（軌跡）：人ごとに「線からの距離」を追い、直近のコマの中央値で側を決める（worker/aggregator/track_judge.py の先頭に、決まりの説明）。距離は画面の高さに対する割合
+  track:
+    win_seconds: 0.3    # 側を決める中央値を、直近この秒数のコマで取る（1 秒 5 枚で 3 コマ・3 枚で 2 コマ。1 コマだけ跳んだ足元を無視する）
+    margin: 0.01        # 線からこれより近い点では、側を決めない（足元のぶれ）
+    confirm_seconds: 0.6  # 決まり 1：越えてから、この秒数そのままなら確定（戻ったら数えない）
+    near_dist: 0.07     # 決まり 2：線からこの距離の内側で消えた人は、扉に入った
+    approach_from: 0.07 #   ただし、この距離より遠くから来た人だけ（扉の前で立っていた人は除く）
+    vanish_seconds: 0.4 #   この秒数見えなければ、消えたとみなす
+    born_dist: 0.13     # 決まり 3：線からこの距離の内側で初めて見えた人を、扉から出てきたかもしれない人とする
+    appear_dist: 0.07   #   その人が、線からこの距離まで離れて、
+    appear_gain: 0.02   #   現れた所より、この距離以上離れたら、扉から出てきた
+    extend: 0.25        # 線の両端より外へ、判定に使う長さ（線の長さに対する割合）
+    shrink: 0.8         # 守り：下から縮んだ枠（足元が隠れた）は使わない（タイル判定と同じ）
+    shrink_top: 0.1
+    same_seconds: 2.0   # 守り：同じ人・同じ向きの通過は、この秒数に 1 回だけ
+    forget_seconds: 10
+  # ③ 判定（両方）：タイルと軌跡の両方が、同じ人・同じ向きの通過を出したときだけ数える（judge.type: vote のとき）
+  vote:
+    vote_seconds: 2.0   # 2 つの判定の通過の時刻が、この秒数以内なら、同じ通過とみなす
+  # 影の判定：本番の判定とは別に、もう 1 つの「追跡 ＋ 判定」を動かし、結果を shadow_crossings に記録だけする（人数には使わない）。
+  # 本番で、今の判定と並べて比べるため。管理画面の一覧（端末ごとの「影」の IN/OUT）と /api/shadow で見られる
+  shadow:
+    enabled: true
+    name: vote+predict  # 記録に付ける名前（設定を変えたら、名前も変える）
+    judge: {type: vote, foot: none}   # aggregator.judge と同じ書き方
+    tracker: {predict: true}          # aggregator.tracker の上書き
+  # 判定の前に、足元を直す（worker/aggregator/foot_fix.py）
+  foot:
+    ratio: 0.75         # head：予想した身長（枠の高さ）のこの倍より低い枠は、足元が隠れたとみなし、頭＋予想の高さに置き換える
+    min_aspect: 1.6     # head：縦÷横がこれ以上の枠だけを、全身として覚える
+    edge: 0.97          # head：枠の下の端が、画面の高さのこの割合より下なら、画面で切れた枠（覚えない）
+    bins: 12            # head：画面の高さを、この数の帯に分けて、帯ごとに身長を覚える
+    min_samples: 8      # head：帯ごとに、この数を覚えるまでは直さない
+    median_frames: 3    # median：足元の y を、直近このコマ数の中央値にする
+
+evaluation:
+  # エッジ系の誤差を比べる基準（サーバー系）
+  reference: {pipeline: server, model: rfdetr_medium}
+  pass_error_pct: 20         # IN/OUT 誤差の合格ライン（±%）
+  edge_vs_server_pt: 10      # エッジ系とサーバー系の誤差の差の許容（ポイント）
+  frame_count_score: 0.4     # フレーム人数の比較で「検出あり」とみなすスコア
+  # 間引きの影響（fps_consistency.csv）で、全フレームの通過イベントと同じとみなす範囲
+  reference_tracker: bytetrack   # 基準（全フレーム）を数えるトラッカー
+  match_max_seconds: 1.5
+  match_max_px: 100

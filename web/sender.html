@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>人検出 送信</title>
+<style>
+  /* 管理画面（backend/admin の index.css・tailwind.config.js）と同じ配色と形 */
+  :root { --bg:248 249 250; --surface:255 255 255; --line:218 220 224; --ink:32 33 36; --sub:95 99 104; --primary:26 115 232;
+          --good:30 142 62; --good-soft:230 244 234; --bad:217 48 37; --bad-soft:252 232 230; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:24 25 28; --surface:32 33 36; --line:60 64 67; --ink:232 234 237; --sub:154 160 166; --primary:138 180 248;
+            --good:129 201 149; --good-soft:28 58 38; --bad:242 139 130; --bad-soft:74 33 31; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: rgb(var(--bg)); color: rgb(var(--ink)); font: 14px "Google Sans", Roboto, system-ui, "Hiragino Sans", "Noto Sans JP", sans-serif; -webkit-font-smoothing: antialiased; }
+  header { display: flex; align-items: center; gap: 8px; height: 64px; padding: 0 16px; background: rgb(var(--surface)); border-bottom: 1px solid rgb(var(--line)); }
+  .logo { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; background: rgb(var(--primary)); color: #fff; font-weight: 700; }
+  .title { font-size: 19px; color: rgb(var(--sub)); }
+  .title span { color: rgb(var(--ink)); }
+  .chip { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 500; background: rgb(var(--line) / .5); color: rgb(var(--sub)); }
+  .chip::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .chip.ok { background: rgb(var(--good-soft)); color: rgb(var(--good)); }
+  .chip.wait { background: rgb(var(--primary) / .12); color: rgb(var(--primary)); }
+  main { max-width: 640px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+  .card { background: rgb(var(--surface)); border: 1px solid rgb(var(--line)); border-radius: 8px; box-shadow: 0 1px 2px rgb(0 0 0 / .05); }
+  .card h2 { margin: 0; padding: 12px 16px; border-bottom: 1px solid rgb(var(--line)); font-size: 15px; font-weight: 500; }
+  .card .body { padding: 16px; }
+  label { display: block; margin: 12px 0 0; font-size: 12px; color: rgb(var(--sub)); }
+  label:first-child { margin-top: 0; }
+  input, select { display: block; width: 100%; height: 40px; margin-top: 4px; padding: 0 12px; font: inherit; font-size: 16px; color: rgb(var(--ink)); background: rgb(var(--surface)); border: 1px solid rgb(var(--line)); border-radius: 8px; }
+  input[type=file] { padding: 7px 12px; font-size: 13px; }
+  input[type=checkbox] { display: inline; width: auto; height: auto; margin: 0 6px 0 0; vertical-align: -2px; }
+  button { width: 100%; height: 44px; margin-top: 16px; border: 1px solid transparent; border-radius: 999px; font: inherit; font-weight: 500; font-size: 15px; background: rgb(var(--primary)); color: #fff; cursor: pointer; }
+  @media (prefers-color-scheme: dark) { button { color: rgb(var(--bg)); } }
+  button.danger { background: transparent; color: rgb(var(--bad)); border-color: rgb(var(--bad) / .4); }
+  button:disabled { opacity: .4; }
+  video { display: block; width: 100%; max-height: 60vh; background: #000; border-radius: 8px; }
+  .counts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 12px; text-align: center; font-size: 12px; color: rgb(var(--sub)); }
+  .counts span { display: block; font-size: 36px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  #in { color: rgb(var(--good)); }
+  #out { color: rgb(var(--bad)); }
+  #banner { margin-bottom: 12px; padding: 12px; border-radius: 8px; text-align: center; font-size: 17px; font-weight: 500; background: rgb(var(--line) / .5); color: rgb(var(--sub)); }
+  #banner.ok { background: rgb(var(--good-soft)); color: rgb(var(--good)); }
+  #banner.wait { background: rgb(var(--primary) / .12); color: rgb(var(--primary)); }
+  #banner.bad { background: rgb(var(--bad-soft)); color: rgb(var(--bad)); }
+  #status { margin-top: 8px; font-size: 12px; color: rgb(var(--sub)); white-space: pre-line; }
+</style>
+</head>
+<body>
+<!--
+  サーバーレス構成の送信ページ。アプリ（Kotlin）を作るときの見本も兼ねる。送り方の決まり：
+    POST <API>  ヘッダー: content-type: application/json / x-device-token / x-camera-id / x-batch-id（重複の排除。端末ID-先頭の撮影時刻）
+    本文: {"ts_ms":[撮影時刻(ミリ秒・サーバーの時計に合わせる), …], "h264":"base64"}  … 長い辺 640、5fps、500kbps、5 秒（25 枚）ずつ
+          H.264 は Annex B。束の先頭は必ずキーフレームにして、束だけでデコードできるようにする（B フレームなし・枚数と時刻の数は同じ）
+          H.264 にできないブラウザは {"frames":[{"ts_ms", "jpeg":"base64"}]}（5 枚ずつ）
+    POST は 1 本ずつ順番に送る（追い越すと、古いほうのフレームは数えられない）
+  スマホは端末を選ぶだけ。選ぶとカメラを開いて待機に入る（前に選んだ端末は覚えていて、開き直しても自動で待機に戻る）。送信の開始・停止は、管理画面の「認識を開始・停止」で決まる（poll の enabled）。
+  試験用のサンプル動画は、開始のたびに先頭から流す。トークンは、リンクの末尾に #token=… を付けると入力しなくて済む。
+  撮影（capture）と送信（sendLoop）は、別々に動かす。ライブ映像（WebRTC）は同じ stream を横から使い、認識の送信は変えない。
+  管理 API（ヘッダー x-device-token）：
+    GET  device/poll?camera_id=  3 秒ごと（ライブの交渉中は 1 秒）→ {now, in, out, enabled, snap, live:{sid, need_offer, answer, ice}}
+    POST device/snapshot {camera_id, jpeg}     snap が true のとき（線の編集の背景）
+    POST device/offer    {camera_id, sid, sdp}  live.need_offer のとき（ICE 候補を集め終えた SDP）
+-->
+<header>
+  <span class="logo">人</span><span class="title">人検出 <span>送信</span></span>
+  <span class="chip" id="state">準備前</span>
+</header>
+<main>
+  <section class="card">
+    <h2>設定</h2>
+    <div class="body">
+      <label for="token">端末トークン</label><input id="token" type="password" autocomplete="off">
+      <label for="camera">端末</label><select id="camera"></select>
+      <label for="source">映像の元</label>
+      <select id="source"><option value="camera">カメラ</option><option value="file">サンプル動画（ファイルを選ぶ）</option></select>
+      <div id="filebox" hidden>
+        <label for="file">動画ファイル（この端末の中で再生する。ファイル自体は送らない）</label><input id="file" type="file" accept="video/*">
+        <div id="remembered" style="margin-top:4px;font-size:12px"></div>
+        <label><input id="loop" type="checkbox">繰り返し流す</label>
+      </div>
+      <button id="toggle" class="danger" hidden>この端末をやめる</button>
+    </div>
+  </section>
+  <section class="card">
+    <h2>映像と認識の結果</h2>
+    <div class="body">
+      <div id="banner">準備前</div>
+      <video id="video" playsinline muted autoplay></video>
+      <div class="counts"><div>IN<span id="in">-</span></div><div>OUT<span id="out">-</span></div></div>
+      <div id="status"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const API = "https://API_ID.execute-api.ap-northeast-1.amazonaws.com/v1/frames";
+const CAMERAS = "https://API_ID.execute-api.ap-northeast-1.amazonaws.com/v1/cameras";   // 端末の一覧
+const ADMIN = "https://ADMIN_URL_ID.lambda-url.ap-northeast-1.on.aws/";   // 管理の Lambda（累計・認識の ON/OFF・静止画・ライブ）
+const FPS = 5, LONG_SIDE = 640, QUALITY = 0.8, BATCH = 5;
+const GROUP = 25, BITRATE = 500_000;   // H.264 は 5 秒ぶんを 1 つにまとめる
+const MAX_AGE_MS = 120000;   // 通信が切れている間はためておき、これより古いものは送らない
+
+const $ = (id) => document.getElementById(id);
+const canvas = document.createElement("canvas");
+let running = false, session = 0, stream = null, wakeLock = null, clockOffset = 0;
+let h264 = false, encoder = null, group = null;   // group = いま圧縮中の 5 秒 { ts, parts, w, h }
+let queue = [], sent = 0, dropped = 0, lastPostMs = 0, error = "";
+let recognize = false, live = null;   // live = { sid, pc, answered }
+let fileUrl = null, relayTimer = 0;   // サンプル動画を流すとき
+let sample = null;   // 選んだサンプル動画。この端末の中（IndexedDB）に覚えておき、開き直しても選び直さない
+let lastTs = 0, startedAt = 0;   // 認識の状態の表示用：処理し終えた映像の撮影時刻と、開始した時刻
+
+// 覚えている動画を読み書きする。value を省くと読むだけ。使えない端末では、覚えないだけ
+function videoStore(value) {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const open = indexedDB.open("hdt", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("video");
+    open.onerror = () => resolve(null);
+    open.onsuccess = () => {
+      try {
+        const tx = open.result.transaction("video", value ? "readwrite" : "readonly"), table = tx.objectStore("video");
+        const req = value ? table.put(value, "sample") : table.get("sample");
+        tx.oncomplete = () => resolve(value || req.result || null);
+        tx.onerror = tx.onabort = () => resolve(null);
+      } catch (_) { resolve(null); }
+    };
+  });
+}
+const showRemembered = () => { $("remembered").textContent = sample?.name ? `使う動画: ${sample.name}（この端末に保存済み）` : ""; };
+$("source").addEventListener("change", () => { localStorage.setItem("hdt.source", $("source").value); $("filebox").hidden = $("source").value !== "file"; arrange(); });
+$("file").addEventListener("change", () => {
+  sample = $("file").files[0] || sample;
+  if (sample) videoStore(sample);
+  showRemembered();
+  arrange();
+});
+$("loop").addEventListener("change", () => { localStorage.setItem("hdt.loop", $("loop").checked ? "1" : ""); $("video").loop = $("loop").checked; });
+// 自動の再生をブラウザに止められたときは、画面に一度触れると、次の問い合わせから流れる
+document.addEventListener("click", () => { if (fileUrl && !recognize) { const v = $("video"); v.play().then(() => v.pause(), () => {}); } });
+
+// リンクの末尾の #token=… を覚えて、アドレス欄からは消す（# の後ろは、サーバーには送られない）
+const given = new URLSearchParams(location.hash.slice(1)).get("token");
+if (given) { localStorage.setItem("hdt.token", given); history.replaceState(null, "", location.pathname); }
+$("token").value = localStorage.getItem("hdt.token") || "";
+$("token").addEventListener("change", () => { localStorage.setItem("hdt.token", $("token").value.trim()); loadCameras(); });
+$("camera").addEventListener("change", () => { localStorage.setItem("hdt.camera", $("camera").value); $("in").textContent = $("out").textContent = "-"; arrange(); });
+
+// 端末の一覧を読み込んで、選択肢にする。端末の追加は、管理画面の側で行う（スマホは選ぶだけ）
+async function loadCameras() {
+  const select = $("camera");
+  select.replaceChildren();
+  if (!$("token").value.trim()) { $("status").textContent = "端末トークンを入れてください"; return; }
+  try {
+    const res = await fetch(CAMERAS, { headers: { "x-device-token": $("token").value.trim() }, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? "端末トークンが違います" : `端末の一覧の取得に失敗 (${res.status})`);
+    const { cameras } = await res.json();
+    cameras.sort((a, b) => a.floor - b.floor || a.name.localeCompare(b.name, "ja"));
+    select.add(new Option("端末を選んでください", ""));
+    for (const c of cameras) select.add(new Option(`${c.floor}階 ${c.name}（${c.id}）`, c.id));
+    const last = localStorage.getItem("hdt.camera");
+    if (cameras.some((c) => c.id === last)) select.value = last;
+    $("status").textContent = cameras.length ? "端末を選ぶと、準備は終わりです" : "端末がまだありません（管理画面で追加します）";
+    arrange();   // 前に選んだ端末があれば、そのまま待機に入る
+  } catch (e) { $("status").textContent = e.message; }
+}
+async function restore() {
+  if (localStorage.getItem("hdt.source") === "file") {
+    $("source").value = "file";
+    $("filebox").hidden = false;
+    $("loop").checked = !!localStorage.getItem("hdt.loop");
+    sample = await videoStore();
+    showRemembered();
+  }
+  await loadCameras();
+}
+restore();
+
+const serverNow = () => Date.now() + clockOffset;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function admin(path, body) {
+  const res = await fetch(ADMIN + path, {
+    method: body ? "POST" : "GET", body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000),
+    headers: { "x-device-token": $("token").value.trim(), ...(body && { "content-type": "application/json" }) },
+  });
+  if (!res.ok) throw new Error(res.status === 401 ? "端末トークンが違います" : `サーバーへの問い合わせに失敗 (${res.status})`);
+  return res.json();
+}
+
+async function poll() {
+  const t0 = Date.now();
+  const s = await admin(`device/poll?camera_id=${encodeURIComponent($("camera").value)}`);
+  // 端末の時計がずれていると、サーバーが「古いフレーム」として捨てるので、返事の時刻に合わせる
+  const offset = s.now - (t0 + Date.now()) / 2;
+  clockOffset = Math.abs(offset) > 500 ? offset : 0;
+  return s;
+}
+
+function draw(v) {
+  const scale = LONG_SIDE / Math.max(v.videoWidth, v.videoHeight);
+  const even = (x) => Math.round(x * scale / 2) * 2;   // H.264 は偶数の大きさだけ
+  const w = even(v.videoWidth), h = even(v.videoHeight);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  canvas.getContext("2d").drawImage(v, 0, 0, w, h);
+}
+
+function snapshot() {
+  const v = $("video");
+  draw(v);
+  return canvas.toDataURL("image/jpeg", QUALITY).split(",")[1];
+}
+
+const codecConfig = (width, height) => ({ codec: "avc1.42001f", width, height, bitrate: BITRATE, framerate: FPS,
+                                         latencyMode: "realtime", avc: { format: "annexb" } });
+
+async function canH264() {
+  try { return (await VideoEncoder.isConfigSupported(codecConfig(640, 360))).supported; } catch (_) { return false; }
+}
+
+const base64 = (blob) => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(r.result.split(",")[1]);
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(blob);
+});
+
+function resetEncoder() {
+  if (encoder && encoder.state !== "closed") encoder.close();
+  encoder = group = null;
+}
+
+// 圧縮中の束を閉じて、送る列に積む
+async function closeGroup() {
+  const g = group;
+  group = null;
+  if (!g) return;
+  await encoder.flush();
+  if (g.parts.length !== g.ts.length) throw new Error("映像の圧縮に失敗しました");
+  queue.push({ ts: g.ts[0], count: g.ts.length, body: JSON.stringify({ ts_ms: g.ts, h264: await base64(new Blob(g.parts)) }) });
+}
+
+async function grabH264(v) {
+  draw(v);
+  const w = canvas.width, h = canvas.height, ts = Math.round(serverNow());
+  const frame = new VideoFrame(canvas, { timestamp: ts * 1000 });
+  // 画面の向きが変わった・間が空いた（認識の停止など）ときは、そこで束を分ける
+  if (group && (group.w !== w || group.h !== h || ts - group.ts[group.ts.length - 1] > 2000)) await closeGroup();
+  await add(frame, w, h, ts);
+}
+
+async function add(frame, w, h, ts) {
+  if (!encoder || encoder.state === "closed") {
+    encoder = new VideoEncoder({
+      output: (chunk) => { const b = new Uint8Array(chunk.byteLength); chunk.copyTo(b); encoding?.parts.push(b); },
+      error: (e) => { error = `映像の圧縮に失敗 (${e.message})`; },
+    });
+  }
+  if (!group) {
+    encoder.configure(codecConfig(w, h));
+    encoding = group = { ts: [], parts: [], w, h };
+  }
+  encoder.encode(frame, { keyFrame: group.ts.length === 0 });
+  frame.close();
+  group.ts.push(ts);
+  if (group.ts.length >= GROUP) await closeGroup();
+}
+let encoding = null;   // 圧縮の結果を入れる束（閉じている途中も指す）
+
+let jpegs = [];
+function grabJpeg() {
+  jpegs.push({ ts_ms: Math.round(serverNow()), jpeg: snapshot() });
+  if (jpegs.length >= BATCH) closeJpegs();
+}
+function closeJpegs() {
+  if (jpegs.length) queue.push({ ts: jpegs[0].ts_ms, count: jpegs.length, body: JSON.stringify({ frames: jpegs }) });
+  jpegs = [];
+}
+
+async function captureLoop() {
+  let next = performance.now();
+  const mine = session;   // 端末を選び直したら、前の分は終わる
+  while (running && mine === session) {
+    const v = $("video");
+    try {
+      if (recognize && v.videoWidth && !v.ended) { if (h264) await grabH264(v); else grabJpeg(); }
+      else { await closeGroup(); closeJpegs(); }   // 動画の終わりや認識の停止では、端数も送る
+    } catch (e) { error = e.message; resetEncoder(); }
+    next = Math.max(next + 1000 / FPS, performance.now());
+    await sleep(next - performance.now());
+  }
+}
+
+async function sendLoop() {
+  const mine = session;   // 端末を選び直したら、前の分は終わる
+  while (running && mine === session) {
+    while (queue.length && serverNow() - queue[0].ts > MAX_AGE_MS) dropped += queue.shift().count;
+    if (!queue.length) { await sleep(50); continue; }
+    const g = queue[0], camera = $("camera").value.trim(), t0 = performance.now();
+    try {
+      const res = await fetch(API, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-device-token": $("token").value.trim(),
+                   "x-camera-id": camera, "x-batch-id": `${camera}-${g.ts}` },
+        body: g.body,
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`送信に失敗 (${res.status})`);
+      queue.shift();
+      sent += g.count;
+      lastPostMs = performance.now() - t0;
+      error = "";
+    } catch (e) {
+      error = e.message;
+      await sleep(1000);   // 同じ束を送り直す（x-batch-id が同じなので、二重には積まれない）
+    }
+  }
+}
+
+function closeLive() {
+  live?.pc.close();
+  live = null;
+}
+
+const gathered = (pc) => new Promise((resolve) => {
+  if (pc.iceGatheringState === "complete") return resolve();
+  pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") resolve(); });
+  setTimeout(resolve, 3000);
+});
+
+// 管理画面がライブを求めたら、今のカメラの映像を WebRTC で送る。認識の送信に回線を残すため、画質と帯域は抑える
+async function handleLive(req) {
+  if (!req) return closeLive();
+  if (live && live.sid !== req.sid) closeLive();
+  if (req.need_offer && !live) {
+    const pc = new RTCPeerConnection({ iceServers: req.ice });
+    live = { sid: req.sid, pc, answered: false };
+    const [track] = stream.getVideoTracks();
+    const sender = pc.addTrack(track, stream);
+    await pc.setLocalDescription(await pc.createOffer());
+    await gathered(pc);
+    const params = sender.getParameters();
+    if (params.encodings?.length) {
+      const v = $("video");
+      const long = fileUrl ? LONG_SIDE : Math.max(v.videoWidth, v.videoHeight);   // 動画のときは、縮小済みの映像を送っている
+      params.encodings[0].maxBitrate = 2_500_000;
+      params.encodings[0].maxFramerate = 15;
+      params.encodings[0].scaleResolutionDownBy = Math.max(1, long / LONG_SIDE);
+      await sender.setParameters(params).catch(() => {});
+    }
+    await admin("device/offer", { camera_id: $("camera").value, sid: req.sid, sdp: pc.localDescription.sdp });
+  } else if (live && req.answer && !live.answered) {
+    live.answered = true;
+    await live.pc.setRemoteDescription({ type: "answer", sdp: req.answer });
+  }
+}
+
+// 管理画面の「開始・停止」に合わせる。動画は、開始のたびに先頭から流す
+async function follow(enabled) {
+  if (enabled === recognize) return;
+  const mine = session;
+  const v = $("video");
+  if (fileUrl) {
+    if (enabled) {
+      await rewind(v);
+      try { await v.play(); } catch (_) { throw new Error("動画の再生が止められました。画面を一度タップしてください"); }
+    } else v.pause();
+  }
+  if (running && mine === session) {
+    recognize = enabled;   // 頭出しが終わってから撮り始める
+    startedAt = serverNow();
+    error = "";
+  }
+  showState();
+}
+
+const rewind = (v) => new Promise((resolve) => {
+  if (v.currentTime === 0) return resolve();
+  v.addEventListener("seeked", resolve, { once: true });
+  setTimeout(resolve, 2000);
+  v.currentTime = 0;
+});
+
+function showState() {
+  $("state").textContent = !running ? "準備前" : recognize ? "送信中" : "待機中";
+  $("state").className = !running ? "chip" : recognize ? "chip ok" : "chip wait";
+  showBanner();
+}
+
+// 認識の状態を大きく出す。映像を送っていることと、認識の結果が返っていることは分けて示す
+function showBanner() {
+  let [tone, text] = ["", "準備前"];
+  if (running && error) [tone, text] = ["bad", error];
+  else if (running && !recognize) [tone, text] = ["wait", "停止中：管理画面の「開始」を待っています"];
+  else if (running) {
+    const age = Math.max(0, Math.round((serverNow() - lastTs) / 1000));
+    if (lastTs >= startedAt) [tone, text] = age < 30 ? ["ok", `認識中（${age} 秒前の映像まで処理済み）`] : ["bad", `認識が遅れています（最後の結果は ${age} 秒前の映像）`];
+    else if (serverNow() - startedAt < 60000) [tone, text] = ["wait", "開始しました：認識の準備中（最初の結果まで 30 秒ほど）"];
+    else [tone, text] = ["bad", "映像を送っていますが、認識の結果がまだ返りません"];
+  }
+  $("banner").textContent = text;
+  $("banner").className = tone;
+}
+
+async function statusLoop() {
+  const mine = session;   // 端末を選び直したら、前の分は終わる
+  while (running && mine === session) {
+    let wait = 3000;
+    try {
+      const s = await poll();
+      if (!running || mine !== session) break;
+      $("in").textContent = s.in;
+      $("out").textContent = s.out;
+      lastTs = s.last_ts || 0;
+      await follow(s.enabled);
+      if (s.snap && $("video").videoWidth) await admin("device/snapshot", { camera_id: $("camera").value, jpeg: snapshot() });
+      try { await handleLive(s.live); } catch (e) { closeLive(); throw e; }
+      if (s.live && !live?.answered) wait = 1000;
+    } catch (e) { error = e.message; showBanner(); }
+    await sleep(wait);
+  }
+}
+
+setInterval(() => {
+  showBanner();
+  if (!running) return;
+  $("status").textContent = `送った枚数 ${sent} / 捨てた枚数 ${dropped} / 待ち ${queue.reduce((n, g) => n + g.count, 0)}\n` +
+    `${h264 ? "H.264" : "JPEG"} / POST ${Math.round(lastPostMs)}ms / 時計の補正 ${Math.round(clockOffset)}ms` +
+    `${fileUrl && $("video").ended ? "\n動画は最後まで流しました（管理画面で停止 → 開始を押すと、先頭から流れます）" : ""}` +
+    `${recognize ? "" : "\n準備できました。管理画面で「開始」を押すと始まります（画面はつけたままにしてください）"}${live ? "\nライブ配信中" : ""}`;
+}, 500);
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch (_) { /* 使えない端末もある */ }
+}
+document.addEventListener("visibilitychange", () => { if (running && !document.hidden) keepAwake(); });
+
+async function openCamera() {
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+  });
+  $("video").srcObject = stream;
+  await $("video").play();
+}
+
+// サンプル動画：カメラの代わりに、ファイルを実時間で再生して、同じように撮る
+async function openFile(file) {
+  const v = $("video");
+  fileUrl = URL.createObjectURL(file);
+  v.srcObject = null;
+  v.src = fileUrl;
+  v.loop = $("loop").checked;
+  await v.play().catch(() => { throw new Error("この動画は、このブラウザで再生できません（H.264 の mp4 を選んでください）"); });
+  v.pause();   // ここで一度再生しておくと、あとで触らなくても再生を始められる
+  await rewind(v);
+  // ライブ映像（WebRTC）用の stream は、canvas に描き直して作る（動画から直接は取れないブラウザがある）
+  const relay = document.createElement("canvas");
+  const scale = Math.min(1, LONG_SIDE / Math.max(v.videoWidth, v.videoHeight));
+  relay.width = Math.round(v.videoWidth * scale);
+  relay.height = Math.round(v.videoHeight * scale);
+  const ctx = relay.getContext("2d");
+  const draw = () => ctx.drawImage(v, 0, 0, relay.width, relay.height);
+  draw();
+  stream = relay.captureStream(15);
+  relayTimer = setInterval(draw, 1000 / 15);
+}
+
+async function start() {
+  const file = $("source").value === "file" ? sample : null;
+  await poll();   // トークンの確認と、時計合わせ
+  recognize = false;   // 始めるかどうかは、statusLoop が管理画面に合わせる
+  if (file) await openFile(file); else await openCamera();
+  h264 = await canH264();
+  resetEncoder(); jpegs = [];
+  queue = []; sent = 0; dropped = 0; error = ""; lastTs = 0; running = true; session++;
+  $("toggle").hidden = false;
+  showState();
+  keepAwake(); captureLoop(); sendLoop(); statusLoop();
+}
+
+function stop() {
+  running = recognize = false;
+  closeLive();
+  stream?.getTracks().forEach((t) => t.stop());
+  clearInterval(relayTimer);
+  if (fileUrl) {
+    $("video").pause();
+    $("video").removeAttribute("src");
+    $("video").load();
+    URL.revokeObjectURL(fileUrl);
+    fileUrl = null;
+  }
+  wakeLock?.release().catch(() => {});
+  $("toggle").hidden = true;
+  showState();
+}
+
+// 選ばれているものに合わせて、待機に入る・やめる。続けて選び直されても、1 つずつ順に行う
+let arranging = Promise.resolve();
+function arrange() {
+  arranging = arranging.then(async () => {
+    if (running) stop();
+    if (!$("token").value.trim() || !$("camera").value) return;
+    if ($("source").value === "file" && !sample) { $("status").textContent = "動画ファイルを選ぶと、準備は終わりです"; return; }
+    $("status").textContent = "準備しています…";
+    try { await start(); } catch (e) {
+      stop();
+      $("status").textContent = e.name === "NotAllowedError" ? "カメラの使用を許可してから、端末を選び直してください" : `準備できませんでした（${e.message}）。端末を選び直してください`;
+    }
+  });
+}
+
+$("toggle").addEventListener("click", () => {
+  localStorage.removeItem("hdt.camera");
+  $("camera").value = "";
+  arrange();
+  $("status").textContent = "端末を選ぶと、準備は終わりです";
+});
+</script>
+</body>
+</html>

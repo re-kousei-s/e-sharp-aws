@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>人検出 AWS 監視</title>
+<style>
+:root { color-scheme: light; --ink:#202124; --sub:#5f6368; --line:#dadce0; --bg:#f6f7f9; --ok:#1e8e3e; --warn:#b06000; --bad:#d93025; --off:#80868b; --blue:#1a73e8; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 system-ui,"Hiragino Sans","Noto Sans JP",sans-serif; }
+header { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; padding:12px 20px; background:#fff; border-bottom:1px solid var(--line); }
+h1 { margin:0; font-size:18px; font-weight:600; } h2 { margin:0 0 8px; font-size:15px; font-weight:600; }
+#time { margin-left:auto; color:var(--sub); font-variant-numeric:tabular-nums; }
+main { max-width:1480px; margin:0 auto; padding:16px 20px 40px; display:grid; gap:16px; }
+.card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; min-width:0; }
+.scroll { overflow-x:auto; }
+.cols { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(min(100%,480px),1fr)); }
+#issues { list-style:none; margin:0; padding:0; display:grid; gap:6px; }
+#issues li { padding:8px 12px; border-radius:6px; border-left:4px solid; background:#fff; }
+#issues .bad { border-color:var(--bad); background:#fce8e6; } #issues .warn { border-color:#f9ab00; background:#fef7e0; } #issues .ok { border-color:var(--ok); background:#e6f4ea; }
+.tag { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; font-weight:600; }
+.tag::before { content:""; width:9px; height:9px; border-radius:50%; background:currentColor; }
+.ok.tag { color:var(--ok); } .warn.tag { color:var(--warn); } .bad.tag { color:var(--bad); } .off.tag { color:var(--off); }
+table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+th,td { padding:7px 10px; text-align:left; border-bottom:1px solid #eceef1; white-space:nowrap; } th { color:var(--sub); font-weight:500; font-size:12px; }
+.num { text-align:right; } .empty { color:var(--sub); } .wrap { white-space:normal; min-width:180px; }
+#map svg { display:block; width:100%; min-width:1000px; height:auto; }
+.hint { color:var(--sub); font-size:12px; margin:6px 0 0; }
+.chart { display:block; width:100%; height:130px; } .chart text { font-size:11px; fill:var(--sub); }
+#tip { position:fixed; z-index:9; pointer-events:none; padding:4px 8px; border-radius:4px; background:#202124; color:#fff; font-size:12px; display:none; }
+.flow { stroke-dasharray:7 5 !important; animation:flow .8s linear infinite; } @keyframes flow { to { stroke-dashoffset:-24; } }
+@media (prefers-reduced-motion:reduce) { .flow { animation:none; } }
+#numbers { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); }
+.big { font-size:30px; font-weight:600; line-height:1.25; font-variant-numeric:tabular-nums; } .big small { font-size:14px; font-weight:500; color:var(--sub); }
+#numbers .label { color:var(--sub); font-size:13px; } #numbers .note { color:var(--sub); font-size:12px; }
+[hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header><h1>人検出 AWS 監視</h1><span id="overall" class="tag off">読み込み中</span><span id="time"></span></header>
+  <main>
+    <ul id="issues" aria-live="polite"></ul>
+    <section id="numbers"></section>
+    <section class="card"><div id="map" class="scroll"><!--DIAGRAM--></div>
+      <p class="hint">映像やデータが流れている線は、点線が動きます。薄い EC2 は、いまは無い枠です。</p></section>
+    <section class="card"><h2>Lambda</h2><div class="scroll"><table>
+      <thead><tr><th>名前</th><th>役割</th><th>状態</th><th class="num">直近 1 分</th><th class="num">同時に動いた最大</th><th class="num">平均の時間</th><th>最後に動いた</th><th>直近 10 分の動き</th><th class="num">60 分の合計</th><th class="num">エラー</th><th class="num">混雑で断った</th></tr></thead>
+      <tbody id="functions"></tbody></table></div><p class="hint">左側は実行ログから数えるので数秒遅れ、右の 3 列（60 分）は CloudWatch の集計なので 1〜3 分遅れて出ます。<span id="unused"></span></p></section>
+    <div class="cols">
+      <section class="card"><h2>EC2 の台数（直近 60 分）</h2><svg id="ec2chart" class="chart" role="img" aria-label="EC2 の台数の移り変わり"></svg></section>
+      <section class="card"><h2>API Gateway の受付（1 分ごとの回数） <small id="apisum" class="hint"></small></h2><svg id="apichart" class="chart" role="img" aria-label="API の呼び出し回数"></svg></section>
+      <section class="card"><h2>いまの EC2</h2><div class="scroll"><table><thead><tr><th>ID</th><th>用途</th><th>状態</th><th>大きさ</th><th>場所</th><th>種類</th><th>起動から</th><th>担当のスマホ</th></tr></thead><tbody id="workers"></tbody></table></div></section>
+      <section class="card"><h2>スマホ</h2><div class="scroll"><table><thead><tr><th>名前</th><th>状態</th><th class="num">IN / OUT</th><th class="num">処理待ち</th><th>最後の結果</th></tr></thead><tbody id="phones"></tbody></table></div></section>
+    </div>
+    <section class="card"><h2>EC2 の増減の記録</h2><div class="scroll"><table><thead><tr><th>時刻</th><th>できごと</th><th>ID</th><th>種類</th><th>理由</th></tr></thead><tbody id="activities"></tbody></table></div></section>
+  </main>
+</div>
+<div id="tip"></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const sum = (a) => a.reduce((x, y) => x + y, 0);
+const ago = (ms) => (ms < 60e3 ? `${Math.max(0, Math.round(ms / 1e3))} 秒前` : ms < 3600e3 ? `${Math.floor(ms / 60e3)} 分前` : ms < 86400e3 ? `${Math.floor(ms / 3600e3)} 時間前` : `${Math.floor(ms / 86400e3)} 日前`);
+const mb = (b) => (b < 1e9 ? `${(b / 1e6).toFixed(1)} MB` : `${(b / 1e9).toFixed(2)} GB`);
+const clock = (ms, sec) => new Date(ms).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: sec ? "2-digit" : undefined, hour12: false });
+const short = (id) => (id || "").slice(-5);
+
+/* ---- 判断（画面を触らない計算だけ） ---- */
+const ROLES = { "hdt-admin": "管理画面とスマホの確認", "hdt-auth": "トークンの確認（結果は 5 分記憶）", "hdt-scaler": "台数管理・S3 の見張り" };
+function workerState(w) {
+  if (w.state === "stopped") return ["off", "停止"];
+  if (w.state === "shutting-down" || w.state === "stopping") return ["warn", "停止中"];
+  return w.ready ? ["ok", "認識できる"] : ["warn", "起動中"];
+}
+/** 直近 span ミリ秒の実行の数と、同時に動いていた最大の数 */
+function activityOf(runs, now, span) {
+  const list = runs.filter((r) => r.end > now - span), marks = [];
+  for (const r of list) marks.push([r.end - r.ms, 1], [r.end, -1]);
+  marks.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let n = 0, peak = 0;
+  for (const [, d] of marks) { n += d; peak = Math.max(peak, n); }
+  return { calls: list.length, peak, failed: list.filter((r) => r.failed).length, average: list.length ? sum(list.map((r) => r.ms)) / list.length : 0 };
+}
+/** 構成図と一覧に出す状態をまとめる */
+function judge(s) {
+  const c = s.scaler, now = s.now, h = s.history, issues = [];
+  for (const [name, text] of Object.entries(s.errors)) issues.push(["bad", `${name} を読めません。${text}`]);
+  const workers = s.instances.filter((i) => i.worker && i.state !== "stopped");
+  // 最終接続は約 10 秒おきにしか書かれないので、読んだ時刻との差で見る。認識の結果が届いている端末も接続中
+  const online = s.phones.filter((p) => (s.phones_at || now) - p.last_seen < 30e3 || now - p.last_ts < 30e3), active = online.filter((p) => p.enabled);
+  const ready = workers.filter((w) => workerState(w)[1] === "認識できる");
+  const wait = s.queue.oldest ? now - s.queue.oldest : 0;
+  const lastResult = Math.max(0, ...s.phones.map((p) => p.last_ts));
+  const working = active.length > 0 && ready.length > 0 && now - lastResult < 60e3;
+  const functions = {};
+  for (const name of Object.keys(ROLES)) {
+    const runs = s.runs[name] || [], m = h && h.functions[name], recent = (k) => (m ? sum(m[k].slice(-10)) : 0);
+    const f = { runs, minute: activityOf(runs, now, 60e3), ten: activityOf(runs, now, 600e3), last: runs.length ? runs.at(-1).end : null,
+      calls: m ? sum(m.invocations) : null, errors: m ? sum(m.errors) : null, throttles: m ? sum(m.throttles) : null };
+    const fails = Math.max(f.ten.failed, recent("errors")), refused = recent("throttles");
+    if (fails) { [f.tone, f.text] = ["bad", "エラーあり"]; issues.push(["bad", `${name} が、この 10 分で ${fails} 回失敗しています。`]); }
+    else if (refused) { [f.tone, f.text] = ["warn", "混雑"]; issues.push(["warn", `${name} が、同時に動ける数の上限で ${refused} 回断られました（この 10 分）。`]); }
+    else if (!s.ready && !runs.length) [f.tone, f.text] = ["off", "確認中"];
+    else if (!f.minute.calls && name === "hdt-auth") [f.tone, f.text] = ["ok", "正常（結果を記憶中）"];   // API Gateway が認可の結果を 5 分覚えるので、毎回は呼ばれない
+    else [f.tone, f.text] = f.minute.calls ? ["ok", "動いている"] : ["off", "呼ばれていない"];
+    functions[name] = f;
+  }
+  const sc = functions["hdt-scaler"], logsRead = s.ready && !s.errors["hdt-scaler のログ"];
+  if (logsRead && (sc.last === null || now - sc.last > 180e3)) { // ふだんは 1 分ごとに動く
+    [sc.tone, sc.text] = ["bad", "止まっている"];
+    issues.push(["bad", `台数管理の Lambda が ${sc.last ? `${ago(now - sc.last)}から` : "10 分以上"}動いていません（ふだんは 1 分ごと）。EC2 が増えも減りもしません。`]);
+  } else if (sc.tone === "off" && sc.last) [sc.tone, sc.text] = ["ok", "正常"];
+  if (c.closed) issues.push(["bad", "S3 がたまりすぎたため、映像の受付を止めています。半分まで減ると自動で再開します。"]);
+  if (c.short_since && now - c.short_since * 1e3 > 90e3) issues.push(["bad", `EC2 が足りない状態が続いています（必要 ${c.target} 台、動いているのは ${ready.length} 台）。`]);
+  else if (active.length && !ready.length) issues.push(["warn", "EC2 の起動を待っています（ふだんは 30 秒ほど）。映像は S3 にためています。"]);
+  if (wait > 60e3 && ready.length) issues.push(["warn", `認識が遅れています。一番古い映像は ${ago(wait)} のものです。`]);
+  if (wait > 120e3 && !active.length && !workers.length) issues.push(["warn", `処理されない映像が S3 に ${s.queue.count} 個残っています（認識中のスマホがないため）。1 日で自動で消えます。`]);
+  if (h) {
+    const e5 = sum(h.api.e5xx.slice(-10));
+    if (e5) issues.push(["bad", `API Gateway が、この 10 分で ${e5} 回、サーバー側の失敗（5xx）を返しました。`]);
+    const failed = h.activities.find((a) => a.failed && now - a.at < 600e3);
+    if (failed) issues.push(["bad", `EC2 を起動できませんでした（${ago(now - failed.at)}）：${failed.why}`]);
+  }
+  return { issues, workers, online, active, ready, wait, lastResult, working, functions };
+}
+/** EC2 の台数の移り変わり [[時刻, 台数], …]。いまの台数から、増減の記録をさかのぼる */
+function timeline(activities, current, from, now) {
+  const points = [[now, current]];
+  let n = current;
+  for (const a of activities) {
+    if (!a.ok) continue;
+    if (a.at < from) break;
+    points.push([a.at, n]);
+    n = Math.max(0, n + (a.up ? -1 : 1));
+    points.push([a.at, n]);
+  }
+  points.push([from, n]);
+  return points.reverse();
+}
+
+/* ---- 表示 ---- */
+const NS = "http://www.w3.org/2000/svg";
+const COLORS = { ok: "#1e8e3e", warn: "#b06000", bad: "#d93025", off: "#80868b" };
+function svg(tag, attrs, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function tag(tone, text) { const e = document.createElement("span"); e.className = `tag ${tone}`; e.textContent = text; return e; }
+/** 表の中身を入れ替える。rows は [セル…] の配列。セルは 文字・部品・{num: 文字}・{wrap: 文字} */
+function fill(id, rows, empty) {
+  const body = $(id), cols = body.parentElement.tHead.rows[0].cells.length;
+  body.replaceChildren(...(rows.length ? rows : [[{ empty }]]).map((row) => {
+    const tr = document.createElement("tr");
+    for (const c of row) {
+      const td = tr.insertCell();
+      if (c instanceof Node) td.append(c);
+      else if (typeof c === "object") { const [k, v] = Object.entries(c)[0]; td.className = k; td.textContent = v; if (k === "empty") td.colSpan = cols; }
+      else td.textContent = c;
+    }
+    return tr;
+  }));
+}
+
+const cell = (id) => document.querySelector(`#diagram [data-cell-id="${id}"]`);
+const iconBox = (id) => cell(id)?.firstElementChild?.getBBox();
+/** 図の部品のそばに、色つきの札を出す。place: 札の中心を、部品の中心からどれだけずらすか */
+function badge(layer, id, tone, text, place) {
+  const b = iconBox(id);
+  if (!b) return;
+  const x = b.x + b.width / 2 + place[0], y = b.y + b.height / 2 + place[1];
+  const g = svg("g", {}), t = svg("text", { x, y: y + 4, "text-anchor": "middle", "font-size": 12, "font-weight": 600, fill: "#fff" }, text);
+  g.append(t); layer.append(g);
+  const w = t.getBBox().width + 18;
+  g.prepend(svg("rect", { x: x - w / 2, y: y - 11, width: w, height: 22, rx: 11, fill: COLORS[tone], stroke: "#fff", "stroke-width": 1.5 }));
+}
+function ring(layer, id, tone) {
+  const b = iconBox(id);
+  if (b) layer.append(svg("rect", { x: b.x - 4, y: b.y - 4, width: b.width + 8, height: b.height + 8, rx: 5, fill: "none", stroke: COLORS[tone], "stroke-width": 3 }));
+}
+function flow(id, on) { cell(id)?.querySelector("path[fill='none']")?.classList.toggle("flow", on); }
+
+function drawMap(s, j) {
+  const root = $("diagram");
+  if (!root) return;
+  let layer = $("live");
+  if (!layer) { layer = svg("g", { id: "live" }); root.append(layer); }
+  layer.replaceChildren();
+  const c = s.scaler, q = s.queue, f = j.functions, now = s.now, calls = (n) => (f[n].minute.calls ? `${f[n].minute.calls} 回/分` : f[n].text);
+  const put = (id, tone, text, place) => { ring(layer, id, tone); badge(layer, id, tone, text, place); };
+  put("phone", j.active.length ? "ok" : "off", j.active.length ? `認識中 ${j.active.length} 台` : j.online.length ? `接続 ${j.online.length} 台（OFF）` : "接続なし", [0, 92]);
+  put("admin", f["hdt-admin"].tone, calls("hdt-admin"), [0, 48]);
+  put("auth", f["hdt-auth"].tone, calls("hdt-auth"), [0, 60]);
+  put("sc", f["hdt-scaler"].tone, f["hdt-scaler"].tone === "bad" ? f["hdt-scaler"].text : calls("hdt-scaler"), [0, -80]);
+  put("rest", c.closed ? "bad" : "ok", c.closed ? "受付を停止中" : "受付中", [0, 84]);
+  put("s3v", c.closed ? "bad" : j.wait > 60e3 ? "warn" : q.count ? "ok" : "off", q.count ? `${q.count}${q.more ? "+" : ""} 個・${mb(q.bytes)}` : "空", [0, 84]);
+  put("ddb", j.working ? "ok" : "off", j.lastResult ? `結果 ${ago(now - j.lastResult)}` : "結果なし", [0, 98]);
+  badge(layer, "asg", j.ready.length ? "ok" : j.workers.length || c.target ? "warn" : "off", `${j.ready.length} 台 ／ 必要 ${c.target ?? 0} 台`, [42, -95]);
+  for (let i = 0; i < 4; i++) { // いる EC2 だけを濃く出す
+    const e = cell(`ec2${i + 1}`), w = j.workers[i];
+    if (!e) continue;
+    e.style.opacity = w ? 1 : 0.13;
+    if (w) { ring(layer, `ec2${i + 1}`, workerState(w)[0]); badge(layer, `ec2${i + 1}`, workerState(w)[0], `${workerState(w)[1]} ${short(w.id)}`, [0, 37]); }
+  }
+  const sending = j.active.length > 0;
+  for (const id of ["f_send", "f_put"]) flow(id, sending && !c.closed);
+  for (const id of ["f_take", "f_gw", "f_save"]) flow(id, j.working);
+  flow("f_poll", j.online.length > 0);
+  flow("f_scale", j.workers.some((w) => workerState(w)[0] !== "ok") || (c.target ?? 0) !== j.workers.length);
+  flow("f_gate", !!c.closed);
+}
+
+const tip = $("tip");
+function hover(target, find) { // find(0〜1 の位置) → 文字
+  target.onpointermove = (e) => {
+    const r = target.getBoundingClientRect(), text = find((e.clientX - r.left) / r.width);
+    tip.style.display = text ? "block" : "none"; tip.textContent = text;
+    tip.style.left = `${Math.min(e.clientX + 12, innerWidth - 170)}px`; tip.style.top = `${e.clientY - 32}px`;
+  };
+  target.onpointerleave = () => { tip.style.display = "none"; };
+}
+/** グラフの枠。上限の線と、時刻。描く範囲を返す */
+function frame(id, top, from, to) {
+  const el = $(id), W = Math.max(280, el.clientWidth), H = 130, box = { x: 28, y: 12, w: W - 36, h: 92 };
+  el.setAttribute("viewBox", `0 0 ${W} ${H}`); el.replaceChildren();
+  for (const v of [0, top]) {
+    const y = box.y + box.h * (1 - v / top);
+    el.append(svg("line", { x1: box.x, x2: box.x + box.w, y1: y, y2: y, stroke: "#dadce0" }), svg("text", { x: box.x - 6, y: y + 4, "text-anchor": "end" }, v));
+  }
+  for (const k of [0, 0.5, 1]) el.append(svg("text", { x: box.x + box.w * k, y: H - 6, "text-anchor": ["start", "middle", "end"][k * 2] }, clock(from + (to - from) * k)));
+  return { el, W, box };
+}
+const inBox = (f, r) => Math.min(1, Math.max(0, (r * f.W - f.box.x) / f.box.w));
+
+function drawNumbers(s, j) {
+  const all = Object.values(j.functions), calls = sum(all.map((f) => f.minute.calls)), others = s.instances.filter((i) => !i.worker && i.state === "running").length;
+  const together = activityOf(all.flatMap((f) => f.runs), s.now, 60e3).peak, starting = j.workers.length - j.ready.length;
+  const cards = [
+    ["Lambda の実行（直近 1 分）", calls, "回", `同時に動いた最大 ${together} 個`],
+    ["認識用の EC2", j.workers.length, "台", `認識できる ${j.ready.length} ／ 起動中・停止中 ${starting} ／ 必要 ${s.scaler.target ?? 0}${others ? ` ／ ほかの EC2 ${others} 台` : ""}`],
+    ["認識中のスマホ", j.active.length, "台", `接続中 ${j.online.length} ／ 登録 ${s.phones.length}`],
+    ["S3 にたまった映像", `${s.queue.count}${s.queue.more ? "+" : ""}`, "個", s.queue.count ? `${mb(s.queue.bytes)} ／ 一番古いのは ${ago(j.wait)}` : "空"]];
+  $("numbers").replaceChildren(...cards.map(([label, value, unit, note]) => {
+    const e = document.createElement("div"), part = (cls, text) => { const x = document.createElement("div"); x.className = cls; x.textContent = text; return x; };
+    const big = part("big", value), small = document.createElement("small"); small.textContent = ` ${unit}`; big.append(small);
+    e.className = "card"; e.append(part("label", label), big, part("note", note)); return e;
+  }));
+}
+function drawFunctions(s, j) {
+  const from = s.now - 600e3, N = 60;
+  fill("functions", Object.entries(j.functions).map(([name, f]) => {
+    const values = Array(N).fill(0);
+    for (const r of f.runs) { const i = Math.floor((r.end - from) / 10e3); if (i >= 0 && i < N) values[i]++; }
+    const spark = svg("svg", { viewBox: "0 0 240 26", width: 240, height: 26 }), top = Math.max(1, ...values);
+    values.forEach((v, i) => { if (v) { const y = Math.max(2, 24 * v / top); spark.append(svg("rect", { x: i * 4, y: 25 - y, width: 3, height: y, fill: "#1a73e8" })); } });
+    spark.append(svg("line", { x1: 0, x2: 240, y1: 25.5, y2: 25.5, stroke: "#dadce0" }));
+    hover(spark, (r) => { const i = Math.min(N - 1, Math.max(0, Math.floor(r * N))); return `${clock(from + i * 10e3, true)} から 10 秒　${values[i]} 回`; });
+    const n = (v) => ({ num: v ?? "–" });
+    return [name, ROLES[name], tag(f.tone, f.text), n(`${f.minute.calls} 回`), n(f.minute.peak), n(f.ten.calls ? `${Math.round(f.ten.average)} ミリ秒` : null), f.last ? ago(s.now - f.last) : "10 分以上前", spark, n(f.calls), n(f.errors), n(f.throttles)];
+  }));
+  const old = s.lambda_all.filter((n) => !(n in ROLES));
+  $("unused").textContent = s.lambda_all.length ? ` AWS にある Lambda は全部で ${s.lambda_all.length} 個。${old.length ? `ここに無い ${old.length} 個（${old.join("・")}）は、いまの構成では使っていません。` : ""}` : "";
+}
+function drawHistory(h) {
+  const n = h.api.count, top = Math.max(4, ...n), a = frame("apichart", top, h.start, h.start + 3600e3), bw = a.box.w / 60;
+  n.forEach((v, i) => { if (v) { const hh = a.box.h * v / top; a.el.append(svg("rect", { x: a.box.x + i * bw + 1, y: a.box.y + a.box.h - hh, width: Math.max(1, bw - 2), height: hh, rx: 1.5, fill: "#1a73e8" })); } });
+  hover(a.el, (r) => { const i = Math.min(59, Math.floor(inBox(a, r) * 60)); return `${clock(h.start + i * 60e3)}　${n[i]} 回（断った ${h.api.e4xx[i]}、失敗 ${h.api.e5xx[i]}）`; });
+  $("apisum").textContent = `合計 ${sum(n)} 回 ／ 断った（4xx）${sum(h.api.e4xx)} ／ サーバーの失敗（5xx）${sum(h.api.e5xx)}`;
+  fill("activities", h.activities.slice(0, 20).map((x) => [
+    `${new Date(x.at).toLocaleDateString("ja-JP", { month: "numeric", day: "numeric" })} ${clock(x.at, true)}`,
+    x.failed ? tag("bad", "起動に失敗") : tag(x.up ? "ok" : "off", `${x.up ? "増えた" : "減った"}${x.ok ? "" : "（途中）"}`), short(x.id) || "–", x.spot ? "スポット" : "通常料金", { wrap: x.why }]), "まだ記録がありません");
+}
+function drawEC2(s, h, count) {
+  const from = s.now - 3600e3, line = timeline(h.activities, count, from, s.now), top = Math.max(4, ...line.map((p) => p[1]));
+  const f = frame("ec2chart", top, from, s.now), X = (t) => f.box.x + f.box.w * (t - from) / 3600e3, Y = (v) => f.box.y + f.box.h * (1 - v / top);
+  const d = line.map(([t, v], i) => `${i ? "L" : "M"}${X(t).toFixed(1)} ${Y(v).toFixed(1)}`).join("");
+  f.el.append(svg("path", { d: `${d}L${X(s.now)} ${Y(0)}L${X(from)} ${Y(0)}Z`, fill: "#1a73e8", "fill-opacity": 0.12 }), svg("path", { d, fill: "none", stroke: "#1a73e8", "stroke-width": 2, "stroke-linejoin": "round" }));
+  hover(f.el, (r) => { const t = from + inBox(f, r) * 3600e3; return `${clock(t)}　${line.filter((p) => p[0] <= t).at(-1)?.[1] ?? 0} 台`; });
+}
+function draw(s) {
+  const h = s.history, j = judge(s), worst = j.issues.some((i) => i[0] === "bad") ? "bad" : j.issues.length ? "warn" : "ok";
+  
+  $("time").textContent = `${clock(s.now, true)} 現在（自動で更新）`;
+  const known = s.ready || Object.keys(s.errors).length, idle = !j.active.length && !j.workers.length;
+  $("issues").replaceChildren(...(j.issues.length ? j.issues : [["ok", !known ? "AWS から読み込んでいます…" : idle ? "問題ありません。認識中のスマホがないので、EC2 は 0 台で待機しています。" : "問題ありません。"]]).map(([tone, text]) => {
+    const li = document.createElement("li"); li.className = tone; li.textContent = text; return li;
+  }));
+  $("overall").className = `tag ${known ? worst : "off"}`; $("overall").textContent = known ? { ok: "正常", warn: "注意", bad: "異常あり" }[worst] : "読み込み中";
+  drawNumbers(s, j); drawMap(s, j); drawFunctions(s, j);
+  fill("workers", s.instances.map((w) => [short(w.id), w.worker ? "認識" : w.name || "–", tag(...(w.worker ? workerState(w) : [w.state === "running" ? "ok" : "off", w.state === "running" ? "稼働中" : w.state])), w.type, w.zone, w.spot ? "スポット" : "通常料金", ago(s.now - w.since).replace("前", ""), w.worker ? `${s.phones.filter((p) => p.worker === w.id).length} 台` : "–"]), "いまは 0 台です（認識が始まると、自動で起動します）");
+  fill("phones", s.phones.map((p) => { const on = j.online.includes(p); return [p.name, tag(on && p.enabled ? "ok" : "off", !on ? "未接続" : p.enabled ? "認識中" : "認識 OFF"), { num: `${p.in} / ${p.out}` }, { num: p.queued }, p.last_ts ? ago(s.now - p.last_ts) : "–"]; }), "端末がありません");
+  if (h) { drawHistory(h); drawEC2(s, h, j.workers.length); }
+}
+
+/* ---- 読み込み ---- */
+async function loop() {
+  if (!document.hidden) { // 裏に回っている間は読まない（サーバーも AWS に聞きに行くのを休む）
+    try {
+      const r = await fetch("/data", { cache: "no-store", signal: AbortSignal.timeout(10e3) });
+      if (!r.ok) throw new Error(`${r.status}`);
+      draw(await r.json());
+    } catch (e) {
+      $("overall").className = "tag bad"; $("overall").textContent = "監視ツールにつながりません"; console.error(e);
+    }
+  }
+  setTimeout(loop, 2000);
+}
+loop();
+</script>
+</body>
+</html>
