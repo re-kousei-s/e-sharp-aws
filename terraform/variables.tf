@@ -30,7 +30,7 @@ variable "instance_types" {
 variable "max_workers" {
   description = "ワーカーの台数の上限"
   type        = number
-  default     = 4
+  default     = 10
 }
 
 variable "phones_per_worker" {

@@ -4,7 +4,7 @@
 
 ![構成図](dev-docs/img/architecture-live.png)
 
-スマホは映像を 15 秒ずつ送る。映像は API Gateway から S3 に入り、EC2 が人を見つけて数え、結果を DynamoDB に書く。EC2 は、認識中の端末がある間だけ動く（0〜4 台、自動で増減）。
+スマホは映像を 15 秒ずつ送る。映像は API Gateway から S3 に入り、EC2 が人を見つけて数え、結果を DynamoDB に書く。EC2 は、認識中の端末がある間だけ動く（0〜10 台、自動で増減）。
 
 なぜこの構成か、どれだけさばけるか、いくらかかるかは [dev-docs](dev-docs/README.md) にある。
 
@@ -43,7 +43,7 @@ task deploy            # ビルドして AWS に置く。初めは 10 分ほど�
 
 ```hcl
 name        = "myevent"   # 資源の名前の頭
-max_workers = 6           # EC2 の上限。1 台で端末 10 台
+max_workers = 20          # EC2 の上限。1 台で端末 10 台
 ```
 
 Terraform の状態（`terraform/terraform.tfstate`）は手元に置かれ、トークンも入っている。なくすと更新も削除もできなくなるので、複数人で使うなら [S3 に置く設定](https://developer.hashicorp.com/terraform/language/backend/s3)に変える。

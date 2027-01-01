@@ -38,7 +38,7 @@ override_resource {
 run "apply" {
   command = apply
   assert {
-    condition     = alltrue([for g in aws_autoscaling_group.worker : g.min_size == 0 && g.max_size == 4])
+    condition     = alltrue([for g in aws_autoscaling_group.worker : g.min_size == 0 && g.max_size == 10])
     error_message = "ワーカーは、0 台から上限まで"
   }
   assert {
