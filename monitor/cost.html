@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>人検出 費用の試算</title>
+<!-- 1 ファイルで動く（監視ツールの /cost でも、ブラウザで直接開いても使える）。AWS には聞きに行かない。計算は下の id="calc" の中だけ -->
+<style>
+:root { color-scheme:light; --page:#f9f9f9; --surface:#fff; --ink:#191919; --sub:#666; --grid:#e7e7e7; --axis:#c2c2c2; --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --warnbg:#fff4d6; }
+@media (prefers-color-scheme:dark) { :root { color-scheme:dark; --page:#0b0b0b; --surface:#191919; --ink:#efefef; --sub:#9c9c9c; --grid:#303030; --axis:#474747; --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; --warnbg:#3a2f10; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--page); color:var(--ink); font:14px/1.6 system-ui,"Hiragino Sans","Noto Sans JP",sans-serif; }
+header { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; padding:12px 20px; background:var(--surface); border-bottom:1px solid var(--grid); }
+h1 { margin:0; font-size:18px; } h2 { margin:0 0 8px; font-size:15px; } a { color:var(--s1); }
+main { max-width:1280px; margin:0 auto; padding:16px 20px 48px; display:grid; gap:16px; }
+.card { background:var(--surface); border:1px solid var(--grid); border-radius:8px; padding:16px; min-width:0; }
+.scroll { overflow-x:auto; } .cols { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr)); }
+table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; } th,td { padding:6px 10px; text-align:left; border-bottom:1px solid var(--grid); white-space:nowrap; }
+th { color:var(--sub); font-weight:500; font-size:12px; } .num { text-align:right; } tfoot td { font-weight:600; } td.why { white-space:normal; min-width:220px; color:var(--sub); }
+input,select,button { font:inherit; color:inherit; background:var(--surface); border:1px solid var(--axis); border-radius:6px; padding:5px 8px; } input[type=number] { width:92px; text-align:right; } button { cursor:pointer; }
+:focus-visible { outline:2px solid var(--s1); outline-offset:1px; }
+.opts { display:flex; flex-wrap:wrap; gap:10px 20px; margin-top:12px; } .opts label { display:flex; align-items:center; gap:8px; }
+.ask { display:flex; flex-wrap:wrap; gap:16px 40px; } .ask label { font-weight:600; } .ask span { display:block; margin-top:4px; font-weight:400; } .ask input[type=number] { width:130px; font-size:28px; }
+.cards { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); } .cards button { text-align:left; padding:14px 16px; border:2px solid var(--grid); border-radius:8px; } .cards button[aria-pressed=true] { border-color:var(--s1); } .cards b { display:block; font-size:32px; line-height:1.3; } .cards small { display:block; color:var(--sub); }
+summary { cursor:pointer; font-weight:600; } details[open] summary { margin-bottom:10px; }
+.hint { color:var(--sub); font-size:12px; margin:8px 0 0; } #warn { background:var(--warnbg); border-radius:8px; padding:10px 14px; } #warn:empty { display:none; }
+.tiles { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); align-items:end; } .tiles span { color:var(--sub); font-size:13px; display:block; } .tiles b { font-size:22px; font-weight:600; } .tiles .hero b { font-size:48px; line-height:1.15; }
+svg { display:block; width:100%; height:auto; } svg text { font-size:12px; fill:var(--sub); } svg .v { fill:var(--ink); } .hit:focus { outline:none; } .hit:focus-visible { outline:2px solid var(--s1); }
+.legend { display:flex; gap:16px; color:var(--sub); font-size:12px; } .legend i { display:inline-block; width:14px; height:3px; vertical-align:middle; margin-right:6px; }
+#tip { position:fixed; z-index:9; pointer-events:none; display:none; padding:6px 10px; border-radius:6px; background:var(--ink); color:var(--surface); font-size:12px; white-space:pre; }
+</style>
+</head>
+<body>
+<header><h1>費用の試算</h1><a href="/" id="back">監視画面へ</a><button id="csv" style="margin-left:auto">CSV で保存</button><button id="reset">初めの値に戻す</button></header>
+<main>
+  <section class="card"><div class="ask" id="ask">
+      <label>月に何件<span><input id="count" type="number" min="1" max="1000" step="1"> 件</span></label>
+      <label>平均デバイス数<span><input id="phones" type="number" min="1" max="1000" step="1"> 台</span></label>
+      <label>平均時間<span><input id="hours" type="number" min="0.5" max="24" step="0.5"> 時間</span></label>
+    </div></section>
+  <section class="cards" id="cards" aria-label="パターンごとの 1 か月の費用"></section>
+  <details class="card"><summary>パターンの中身を変える</summary>
+    <div class="scroll"><table><thead><tr><th>名前</th><th class="num">件数（倍）</th><th class="num">デバイス数（倍）</th><th class="num">時間（倍）</th><th class="num">通過人数（1 台・1 時間）</th><th>EC2 の料金</th><th></th></tr></thead><tbody id="patterns"></tbody></table></div>
+    <p class="hint">上の 3 つの数字に、この倍率をかける（1 なら入力どおり。1 件の時間は 24 時間まで）。通過人数の目安：空いている 50 ／ ふつう 400 ／ 混んでいる 1,150（負荷試験の動画と同じ）。</p>
+    <div class="opts"><button id="addp">＋ パターンを足す</button>
+      <label>開いておく管理画面 <input id="screens" type="number" min="0" max="50" step="1"> 画面</label>
+      <label>1 ドル <input id="yen" type="number" min="50" max="400" step="1"> 円</label></div></details>
+  <div id="warn" role="status"></div>
+  <section class="card"><h2 id="picked"></h2><div class="tiles" id="tiles" aria-live="polite"></div></section>
+  <div class="cols">
+    <section class="card"><h2>何にいくらかかるか</h2><div id="c-service"></div></section>
+    <section class="card"><h2>月の件数を変えると <small class="hint" id="n-count"></small></h2><div class="legend" id="legend0"></div><div id="c-count"></div></section>
+    <section class="card"><h2>デバイス数を変えると <small class="hint" id="n-phone"></small></h2><div class="legend" id="legend"></div><div id="c-phone"></div></section>
+    <section class="card"><h2>時間を変えると <small class="hint" id="n-hour"></small></h2><div class="legend" id="legend2"></div><div id="c-hour"></div></section>
+  </div>
+  <section class="card"><h2>費用の内訳</h2><div class="scroll"><table id="t-cost"></table></div></section>
+  <section class="card"><h2>Lambda の呼び出し</h2><div class="scroll"><table id="t-lambda"></table></div><p class="hint">映像の受け取りと認識は、Lambda を通らない（API Gateway → S3 → EC2）。</p></section>
+  <section class="card"><h2>通信量</h2><div class="scroll"><table id="t-net"></table></div><p class="hint">会場の回線は「端末 → AWS」の速さが要る。</p></section>
+  <p class="hint">東京リージョン、税抜き、無料枠は引いていない。単価は 2027-01-02 に AWS の価格表で確認（Spot は変動する）。回数と量は負荷試験の実測が元で、「推定」と書いたものは測っていない。請求の実績ではない。AMI・S3 の保管料は入っていない。</p>
+</main>
+<div id="tip"></div>
+<script id="calc">
+"use strict";
+// 単価（ドル、東京）
+const PRICE = { spot: 0.043, ondemand: 0.10673, disk: 0.096 / 730, api: 4.25e-6, s3put: 4.7e-6, s3get: 0.37e-6, write: 0.715e-6, read: 0.1425e-6, call: 0.2e-6, gbs: 1.66667e-5, log: 0.76, out: 0.114 };
+// 1 つあたりの量
+const USE = {
+  clipSec: 15, clipKB: 1255,            // 映像 1 通。500kbps を base64 にした大きさ（実測）
+  perEc2: 15, maxEc2: 10, diskGB: 8, lastMin: 10, shrinkMin: 2,   // 終わってから、最後の 1 台は 10 分、ほかは 2 分で消える
+  workerList: 720, reads: 21,           // 一覧は EC2 1 台 1 時間あたり。読み込みは映像 1 通あたり（実測）
+  writeMin: 4, writeBusy: 6, busy: 1150,   // 書き込みは映像 1 通あたり。混んだ動画で 約 6（実測）、人がいないと 4（推定）。間は直線で結ぶ
+  poll: 360, screen: 1200, scaler: 840, auth: 12,   // 1 時間あたりの回数：端末 10 秒ごと・管理画面 3 秒ごと・台数管理（動いている間の実測）・トークンの確認（5 分覚える）
+  month: 730, idle: 60 * (PRICE.call + 0.165 * 0.25 * PRICE.gbs + PRICE.write + 4 * PRICE.read + 650 / 1e9 * PRICE.log),   // イベントのない時間も、台数管理が 1 分に 1 回動く（実測）。1 時間あたりのドル
+  pollKB: 1, screenKB: 0.5,             // 返事の大きさ（推定。管理画面は端末 1 台あたり）
+};
+const FN = { poll: ["hdt-admin（端末の問い合わせ）", "端末ごとに 10 秒に 1 回", 0.040, 0.5, 400], screen: ["hdt-admin（管理画面）", "開いている画面ごとに 3 秒に 1 回", 0.040, 0.5, 400], scaler: ["hdt-scaler（EC2 の台数管理）", "動いている間は 1 分に約 14 回。台数によらない", 0.150, 0.25, 650], auth: ["hdt-auth（トークンの確認）", "5 分に 1 回。台数によらない", 0.070, 0.25, 580] };
+
+// 1 つのイベントの量と費用（ドル）
+function estimate(e, o) {
+  const hours = e.count * e.hours, on = e.phones > 0 && hours > 0, phoneHours = e.phones * hours, clips = phoneHours * 3600 / USE.clipSec;
+  const ec2 = on ? Math.ceil(e.phones / USE.perEc2) : 0;
+  const ec2Hours = on ? ec2 * hours + e.count * (USE.lastMin + (ec2 - 1) * USE.shrinkMin) / 60 : 0;
+  const writes = clips * (USE.writeMin + (USE.writeBusy - USE.writeMin) * e.people / USE.busy), reads = clips * USE.reads;
+  const calls = { poll: phoneHours * USE.poll, screen: o.screens * hours * USE.screen, scaler: on ? hours * USE.scaler : 0, auth: on ? hours * USE.auth : 0 };
+  const lambda = {}; let callCost = 0, logGB = 0;
+  for (const k in FN) { const gbs = calls[k] * FN[k][2] * FN[k][3], cost = calls[k] * PRICE.call + gbs * PRICE.gbs; lambda[k] = { calls: calls[k], gbs, cost }; callCost += cost; logGB += calls[k] * FN[k][4] / 1e9; }
+  const lists = ec2Hours * USE.workerList + calls.scaler;
+  const upGB = clips * USE.clipKB / 1e6, outGB = (calls.poll * USE.pollKB + calls.screen * USE.screenKB * e.phones) / 1e6;
+  const rows = [   // [種類, もの, 量, 単位, 単価, 説明]
+    ["EC2", "EC2（認識）", ec2Hours, "台・時間", PRICE.spot * (1 - o.od) + PRICE.ondemand * o.od, "端末 15 台に 1 台。終わってから消えるまでの分も含む"],
+    ["EC2", "EC2 のディスク", ec2Hours * USE.diskGB, "GB・時間", PRICE.disk, "1 台 8GB"],
+    ["DynamoDB", "DynamoDB 書き込み", writes, "回", PRICE.write, "追跡の状態・人数・通過の記録。人が多いほど増える"],
+    ["DynamoDB", "DynamoDB 読み込み", reads, "回", PRICE.read, "追跡の状態・線の設定など"],
+    ["API Gateway", "API Gateway 映像の受け取り", clips, "回", PRICE.api, "端末ごとに 15 秒に 1 回"],
+    ["S3", "S3 置く", clips, "回", PRICE.s3put, "映像 1 通に 1 回"],
+    ["S3", "S3 取り出す", clips, "回", PRICE.s3get, "映像 1 通に 1 回。消すのは無料"],
+    ["S3", "S3 一覧", lists, "回", PRICE.s3put, "EC2 が 5 秒に 1 回と、台数管理"],
+    ["Lambda・ログ", "Lambda", Object.values(calls).reduce((a, b) => a + b, 0), "回", null, "下の表に内訳", callCost],
+    ["Lambda・ログ", "ログ", logGB, "GB", PRICE.log, "Lambda の記録"],
+    ["通信", "AWS から外への通信", outGB, "GB", PRICE.out, "人数などの返事（推定）。映像が入ってくる分は無料"],
+    ["待機", "待機（イベントのない時間）", 0, "時間", USE.idle, "台数管理の見回り（1 分に 1 回）。EC2 は 0 台"],
+  ].map(([group, name, amount, unit, price, why, cost]) => ({ group, name, amount, unit, price, why, cost: cost ?? amount * price }));
+  return { rows, lambda, ec2, ec2Hours, clips, phoneHours, people: phoneHours * e.people, upGB, outGB, mbps: e.phones * USE.clipKB * 8 / 1000 / USE.clipSec, cost: rows.reduce((a, r) => a + r.cost, 0) };
+}
+// 全部のイベントの 1 か月の合計
+function total(events, o) {
+  const each = events.map((e) => estimate(e, o)), t = estimate({ count: 0, hours: 0, phones: 0, people: 0 }, { ...o, screens: 0 });
+  for (const r of each) {
+    r.rows.forEach((x, i) => { t.rows[i].amount += x.amount; t.rows[i].cost += x.cost; });
+    for (const k in FN) for (const f of ["calls", "gbs", "cost"]) t.lambda[k][f] += r.lambda[k][f];
+    for (const f of ["ec2Hours", "clips", "phoneHours", "people", "upGB", "outGB", "cost"]) t[f] += r[f];
+    t.ec2 = Math.max(t.ec2, r.ec2); t.mbps = Math.max(t.mbps, r.mbps);
+  }
+  const idle = t.rows.at(-1); idle.amount = Math.max(0, USE.month - events.reduce((a, e) => a + e.count * e.hours, 0)); idle.cost = idle.amount * idle.price; t.cost += idle.cost;
+  return { ...t, each };
+}
+</script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id), esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const INIT = { count: 4, phones: 10, hours: 10, pick: 1, patterns: [
+  { name: "少なめ", count: 1, hours: 1, phones: 1, people: 50, od: 0 },
+  { name: "ふつう", count: 1, hours: 1, phones: 1, people: 400, od: 0 },
+  { name: "最悪", count: 1, hours: 1.2, phones: 1, people: 1150, od: 1 }], screens: 1, yen: 150 };
+const FIELDS = [["count", 1, 1000], ["phones", 1, 1000], ["hours", 0.5, 24]];
+const PF = [["count", 0.1, 10, 0.1], ["phones", 0.1, 10, 0.1], ["hours", 0.1, 10, 0.1], ["people", 0, 10000, 10]], MAXP = 4, ODS = [[0, "Spot（ふだん）"], [0.5, "半分が通常料金"], [1, "全部が通常料金（Spot が取れない）"]];
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number.isFinite(+v) ? +v : lo));
+function clean(s) {   // URL や保存した値は、そのまま信じない
+  const ps = (Array.isArray(s?.patterns) ? s.patterns : []).slice(0, MAXP).map((p, i) => ({ name: String(p?.name ?? `パターン ${i + 1}`).slice(0, 20), ...Object.fromEntries(PF.map(([k, lo, hi]) => [k, clamp(p?.[k] ?? 1, lo, hi)])), od: [0, 0.5, 1].includes(+p?.od) ? +p.od : 0 }));
+  const patterns = ps.length ? ps : structuredClone(INIT.patterns);
+  return { ...Object.fromEntries(FIELDS.map(([k, lo, hi]) => [k, clamp(s?.[k] ?? INIT[k], lo, hi)])), patterns, pick: Math.round(clamp(s?.pick ?? 0, 0, patterns.length - 1)), screens: clamp(s?.screens ?? 1, 0, 50), yen: clamp(s?.yen ?? 150, 50, 400) };
+}
+let S;
+try { S = clean(JSON.parse(decodeURIComponent(location.hash.slice(1)))); } catch { S = structuredClone(INIT); }
+
+// 入力にパターンの倍率をかけたもの。1.1 × 10 が 11.000000000000002 になり、切り上げで 12 になるのを防ぐ
+const up = (v) => Math.ceil(+v.toFixed(6)), mix = (e, p) => ({ count: up(e.count * p.count), hours: Math.min(24, +(e.hours * p.hours).toFixed(2)), phones: up(e.phones * p.phones), people: p.people });
+const sumOf = (e, p) => total([mix(e, p)], { ...S, od: p.od });
+const n0 = (v) => Math.round(v).toLocaleString("ja-JP");
+const yen = (usd) => { const v = usd * S.yen; return `${v > 0 && v < 10 ? v.toFixed(1) : n0(v)} 円`; };
+const amount = (v) => (v >= 1e8 ? `${(v / 1e8).toFixed(2)} 億` : v >= 1e6 ? `${n0(v / 1e4)} 万` : v >= 100 || v === 0 ? n0(v) : v.toFixed(v < 1 ? 3 : 1));
+const gb = (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} TB` : v >= 1 ? `${v.toFixed(1)} GB` : `${(v * 1000).toFixed(1)} MB`);
+
+function bars(el, items) {   // 横棒。値は棒の先に出す
+  const W = 560, L = 150, R = 90, H = 34, max = Math.max(...items.map((d) => d.value), 1e-9);
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${items.length * H + 4}" role="group">` + items.map((d, i) => {
+    const w = (W - L - R) * d.value / max, y = i * H + 8, r = Math.min(4, w / 2), label = [...d.name].length > 11 ? [...d.name].slice(0, 10).join("") + "…" : d.name;
+    return `<g class="hit" tabindex="0" role="img" aria-label="${esc(d.tip.replace(/\n/g, "、"))}" data-tip="${esc(d.tip)}"><rect x="0" y="${i * H}" width="${W}" height="${H}" fill="transparent"/>
+      <text x="${L - 10}" y="${y + 13}" text-anchor="end">${esc(label)}</text><path d="M${L} ${y}h${w - r}q${r} 0 ${r} ${r}v${18 - 2 * r}q0 ${r} ${-r} ${r}h${r - w}z" fill="var(--s1)"/><text class="v" x="${L + w + 8}" y="${y + 13}">${esc(d.text)}</text></g>`;
+  }).join("") + `<line x1="${L}" x2="${L}" y1="0" y2="${items.length * H + 4}" stroke="var(--axis)"/></svg>`;
+}
+const nice = (v) => { const p = 10 ** Math.floor(Math.log10(v)); return [1, 2, 2.5, 5, 10].find((m) => m * p >= v) * p; };
+function lines(el, xs, unit, series, now) {   // 折れ線。指した所の値をまとめて出す
+  const W = 560, H = 250, L = 64, R = 16, T = 14, B = 30, step = nice(Math.max(...series.flatMap((s) => s.ys), 1) / 4), top = step * 4;
+  const X = (x) => L + (W - L - R) * (x - xs[0]) / (xs.at(-1) - xs[0]), Y = (y) => H - B - (H - T - B) * y / top, band = (W - L - R) / (xs.length - 1);
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="group">` + [0, 1, 2, 3, 4].map((k) => `<line x1="${L}" x2="${W - R}" y1="${Y(k * step)}" y2="${Y(k * step)}" stroke="var(${k ? "--grid" : "--axis"})"/><text x="${L - 8}" y="${Y(k * step) + 4}" text-anchor="end">${n0(k * step)} 円</text>`).join("") +
+    xs.filter((_, i) => i % Math.ceil(xs.length / 7) === 0 || i === xs.length - 1).map((x) => `<text x="${X(x)}" y="${H - 8}" text-anchor="${x === xs.at(-1) ? "end" : "middle"}">${n0(x)} ${unit}</text>`).join("") +
+    (now >= xs[0] && now <= xs.at(-1) ? `<line x1="${X(now)}" x2="${X(now)}" y1="${T}" y2="${H - B}" stroke="var(--sub)" stroke-width="1.5" stroke-dasharray="6 4"/><text x="${X(now) + (X(now) > W - 90 ? -6 : 6)}" y="${T + 10}" text-anchor="${X(now) > W - 90 ? "end" : "start"}">入力した値</text>` : "") +
+    series.map((s) => `<polyline points="${xs.map((x, i) => `${X(x)},${Y(s.ys[i])}`).join(" ")}" fill="none" stroke="var(${s.color})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${X(xs.at(-1))}" cy="${Y(s.ys.at(-1))}" r="4" fill="var(${s.color})" stroke="var(--surface)" stroke-width="2"/>`).join("") +
+    xs.map((x, i) => { const tip = `${n0(x)} ${unit}\n` + series.map((s) => `${s.name}：${n0(s.ys[i])} 円`).join("\n"); return `<rect class="hit" tabindex="0" role="img" aria-label="${esc(tip.replace(/\n/g, "、"))}" data-tip="${esc(tip)}" x="${X(x) - band / 2}" y="${T}" width="${band}" height="${H - T - B}" fill="transparent"/>`; }).join("") + "</svg>";
+}
+const table = (head, rows, foot) => `<thead><tr>${head.map((h) => `<th${h[1] ? ' class="num"' : ""}>${h[0]}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c, i) => `<td class="${head[i][1] ? "num" : head[i][2] || ""}">${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody>` + (foot ? `<tfoot><tr>${foot.map((c, i) => `<td${head[i][1] ? ' class="num"' : ""}>${esc(c)}</td>`).join("")}</tr></tfoot>` : "");
+
+let T, E;
+function draw() {
+  const P = S.patterns[S.pick], all = S.patterns.map((p) => sumOf(S, p));
+  E = mix(S, P); T = all[S.pick];
+  $("picked").textContent = `「${P.name}」の内訳（月 ${E.count} 件 × ${E.phones} 台 × ${E.hours} 時間）`;
+  if ($("cards").children.length !== all.length) $("cards").innerHTML = all.map((_, i) => `<button data-i="${i}"><small></small><b></b><small></small><small></small></button>`).join("");
+  all.forEach((t, i) => { const c = $("cards").children[i], p = S.patterns[i], m = mix(S, p); c.setAttribute("aria-pressed", i === S.pick); [p.name, `月 ${yen(t.cost)}`, `1 年 ${yen(t.cost * 12)} ／ 1 件 ${yen(t.each[0].cost / m.count)}`, `${m.count} 件・${m.phones} 台・${m.hours} 時間・${ODS.find((o) => o[0] === p.od)[1]}`].forEach((v, k) => { c.children[k].textContent = v; }); });
+  const pct = (c) => `${(T.cost ? c / T.cost * 100 : 0).toFixed(1)}%`, calls = Object.values(T.lambda).reduce((a, f) => a + f.calls, 0), lambdaCost = Object.values(T.lambda).reduce((a, f) => a + f.cost, 0);
+  $("warn").textContent = E.phones > USE.perEc2 * USE.maxEc2 ? "⚠ 1 件で 150 台を超えています。今の設定では EC2 は 10 台までなので、上限を上げないと認識が遅れます（費用は、上げた場合の額）。" : E.phones > 50 ? "⚠ 1 件で 50 台を超える規模は、まだ実際には流していません。" : "";
+  $("tiles").innerHTML = [["端末 1 台・1 時間あたり", yen(T.cost / T.phoneHours)], ["1 か月に数える人数", `${amount(T.people)} 人`], ["EC2（一番多いとき）", `${T.ec2} 台`], ["Lambda の呼び出し（月）", `${amount(calls)} 回`], ["映像の通信量（月）", gb(T.upGB)], ["会場の回線（上り）", `${T.mbps.toFixed(1)} Mbps`]].map(([a, b]) => `<div><span>${a}</span><b>${b}</b></div>`).join("");
+  const groups = new Map(); for (const r of T.rows) groups.set(r.group, (groups.get(r.group) || 0) + r.cost);
+  bars($("c-service"), [...groups].sort((a, b) => b[1] - a[1]).map(([name, v]) => ({ name, value: v, text: yen(v), tip: `${name}\n${yen(v)}（${pct(v)}）\n` + T.rows.filter((r) => r.group === name).map((r) => `${r.name}：${yen(r.cost)}`).join("\n") })));
+  const at = (x) => S.patterns.map((p, i) => ({ name: p.name, color: `--s${i + 1}`, ys: x.map((c) => sumOf({ ...S, ...c }, p).cost * S.yen) }));
+  const ct = Array.from({ length: 11 }, (_, i) => i ? i * Math.max(3, Math.ceil(S.count / 10)) : 1), ph = Array.from({ length: 11 }, (_, i) => i ? i * Math.max(10, Math.ceil(S.phones / 100) * 10) : 1), hr = Array.from({ length: 24 }, (_, i) => i + 1);
+  $("legend0").innerHTML = $("legend").innerHTML = $("legend2").innerHTML = S.patterns.map((p, i) => `<span><i style="background:var(--s${i + 1})"></i>${esc(p.name)}</span>`).join("");
+  for (const id of ["n-count", "n-phone", "n-hour"]) $(id).textContent = "1 か月の費用";
+  lines($("c-count"), ct, "件", at(ct.map((count) => ({ count }))), S.count);
+  lines($("c-phone"), ph, "台", at(ph.map((phones) => ({ phones }))), S.phones); lines($("c-hour"), hr, "時間", at(hr.map((hours) => ({ hours }))), S.hours);
+  $("t-cost").innerHTML = table([["もの"], ["量", 1], ["単価（ドル）", 1], ["費用", 1], ["割合", 1], ["何の分か", 0, "why"]], T.rows.map((r) => [r.name, `${amount(r.amount)} ${r.unit}`, r.price === null ? "−" : r.price < 1e-3 ? (r.unit === "回" ? `100 万回 ${(r.price * 1e6).toFixed(r.price * 1e6 < 1 ? 4 : 2)}` : r.price.toFixed(6)) : r.price.toFixed(4), yen(r.cost), pct(r.cost), r.why]), ["合計", "", "", yen(T.cost), "100%", ""]);
+  $("t-lambda").innerHTML = table([["関数"], ["呼び出し", 1], ["1 台・1 時間あたり", 1], ["1 回の時間", 1], ["計算の量", 1], ["費用", 1], ["いつ動くか", 0, "why"]], Object.entries(T.lambda).map(([k, f]) => [FN[k][0], `${amount(f.calls)} 回`, `${amount(f.calls / T.phoneHours)} 回`, `${FN[k][2] * 1000} ms`, `${amount(f.gbs)} GB 秒`, yen(f.cost), FN[k][1]]), ["合計", `${amount(calls)} 回`, `${amount(calls / T.phoneHours)} 回`, "", "", yen(lambdaCost), ""]);
+  $("t-net").innerHTML = table([["どこからどこへ"], ["量", 1], ["端末 1 台・1 時間", 1], ["一番多いときの速さ", 1], ["費用", 1], ["説明", 0, "why"]], [
+    ["端末 → AWS（映像）", gb(T.upGB), gb(T.upGB / T.phoneHours), `${T.mbps.toFixed(1)} Mbps`, "無料", "1 台 約 0.67Mbps。500kbps の映像を、文字（base64）にして送るので増える"],
+    ["S3 → EC2（映像）", gb(T.upGB), gb(T.upGB / T.phoneHours), `${T.mbps.toFixed(1)} Mbps`, "無料", "同じリージョンの中（S3 のゲートウェイ）"],
+    ["AWS → 端末・管理画面", gb(T.outGB), gb(T.outGB / T.phoneHours), "−", yen(T.outGB * PRICE.out), "人数や設定の返事（推定）。ライブ映像は含まない"]]);
+  history.replaceState(null, "", "#" + encodeURIComponent(JSON.stringify(S)));   // 条件は URL に残る。URL を送れば同じ試算を開ける
+}
+function inputs() {
+  for (const [k] of FIELDS) $(k).value = S[k];
+  $("patterns").innerHTML = S.patterns.map((p, i) => `<tr data-i="${i}"><td><input data-k="name" maxlength="20" size="10" aria-label="名前" value="${esc(p.name)}"></td>${PF.map(([k, lo, hi, st], j) => `<td class="num"><input type="number" data-k="${k}" min="${lo}" max="${hi}" step="${st}" aria-label="${["件数の倍率", "デバイス数の倍率", "時間の倍率", "通過人数"][j]}" value="${p[k]}"></td>`).join("")}<td><select data-k="od" aria-label="EC2 の料金">${ODS.map(([v, t]) => `<option value="${v}" ${v === p.od ? "selected" : ""}>${t}</option>`).join("")}</select></td><td><button data-del aria-label="${esc(p.name)} を消す" ${S.patterns.length < 2 ? "disabled" : ""}>消す</button></td></tr>`).join("");
+  $("addp").disabled = S.patterns.length >= MAXP;
+  $("screens").value = S.screens; $("yen").value = S.yen;
+}
+for (const [k, lo, hi] of FIELDS) { $(k).oninput = () => { if ($(k).value !== "") S[k] = clamp(k === "hours" ? $(k).value : Math.round($(k).value), lo, hi); draw(); }; $(k).onchange = inputs; }
+$("cards").onclick = (v) => { const c = v.target.closest("button"); if (c) { S.pick = +c.dataset.i; draw(); } };
+$("patterns").addEventListener("input", (v) => {
+  const i = +v.target.closest("tr").dataset.i, p = S.patterns[i], k = v.target.dataset.k, f = PF.find((x) => x[0] === k);
+  if (k === "name") p.name = v.target.value; else if (k === "od") p.od = +v.target.value; else if (v.target.value !== "") p[k] = clamp(v.target.value, f[1], f[2]);
+  draw();
+});
+$("patterns").addEventListener("change", (v) => { if (v.target.type === "number") { inputs(); draw(); } });
+$("patterns").addEventListener("click", (v) => { if (v.target.matches("[data-del]")) { const i = +v.target.closest("tr").dataset.i; S.patterns.splice(i, 1); if (S.pick > i || S.pick >= S.patterns.length) S.pick--; inputs(); draw(); } });
+$("addp").onclick = () => { if (S.patterns.length < MAXP) S.patterns.push({ ...S.patterns[S.pick], name: `パターン ${S.patterns.length + 1}` }); inputs(); draw(); };
+for (const [id, lo, hi] of [["screens", 0, 50], ["yen", 50, 400]]) $(id).oninput = () => { if ($(id).value !== "") S[id] = clamp($(id).value, lo, hi); draw(); };
+$("reset").onclick = () => { S = structuredClone(INIT); inputs(); draw(); };
+$("csv").onclick = () => {
+  const cell = (c) => { c = String(c); if (/^[=+\-@]/.test(c)) c = "'" + c; return `"${c.replace(/"/g, '""')}"`; };   // 表計算ソフトに式として読まれないように
+  const rows = [["パターン", "月の件数", "デバイス数", "時間", "通過人数/台・時", "もの", "量", "単位", "1か月の費用（円）"], ...S.patterns.flatMap((p) => { const m = mix(S, p); return sumOf(S, p).rows.map((x) => [p.name, m.count, m.phones, m.hours, m.people, x.name, x.amount, x.unit, (x.cost * S.yen).toFixed(2)]); })];
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(["\ufeff" + rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv" })); a.download = "費用の試算.csv"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+const tip = $("tip"), show = (el, x, y) => { tip.textContent = el.dataset.tip; tip.style.display = "block"; tip.style.left = `${Math.max(8, Math.min(x + 14, innerWidth - tip.offsetWidth - 8))}px`; tip.style.top = `${Math.max(8, Math.min(y + 14, innerHeight - tip.offsetHeight - 8))}px`; };
+document.addEventListener("pointermove", (v) => { const el = v.target.closest?.(".hit"); if (el) show(el, v.clientX, v.clientY); else tip.style.display = "none"; });
+document.addEventListener("focusin", (v) => { if (v.target.matches(".hit")) { const b = v.target.getBoundingClientRect(); show(v.target, b.left + b.width / 2, b.top + b.height / 2); } else tip.style.display = "none"; });
+$("back").hidden = location.protocol === "file:";
+inputs(); draw();
+</script>
+</body>
+</html>

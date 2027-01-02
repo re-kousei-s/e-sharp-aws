@@ -36,14 +36,14 @@ task deploy            # ビルドして AWS に置く。初めは 10 分ほど�
 | `task deploy` | ビルドして置く（更新も同じ） |
 | `task check` | テスト |
 | `task monitor:key` → `task monitor:up` | 監視ツールを http://localhost:18100 で動かす（鍵を作るのは 1 回だけ） |
-| `task loadtest VIDEO=/path/people.mp4 PHONES=10` | 負荷試験（料金がかかる） |
+| `task loadtest VIDEO=/path/people.mp4 PHONES=10` | 負荷試験（料金がかかる）。中身は `tools/loadtest.sh` で、接続先を `.env` に書けば、単独でも動く（`-h` で使い方） |
 | `task destroy` | AWS に置いたものと記録を、すべて消す |
 
 設定は `terraform/terraform.tfvars` に書く（Git には入らない）。項目は [terraform/variables.tf](terraform/variables.tf) にある。
 
 ```hcl
 name        = "myevent"   # 資源の名前の頭
-max_workers = 20          # EC2 の上限。1 台で端末 10 台
+max_workers = 20          # EC2 の上限。1 台で端末 15 台
 ```
 
 Terraform の状態（`terraform/terraform.tfstate`）は手元に置かれ、トークンも入っている。なくすと更新も削除もできなくなるので、複数人で使うなら [S3 に置く設定](https://developer.hashicorp.com/terraform/language/backend/s3)に変える。
@@ -56,7 +56,7 @@ Terraform の状態（`terraform/terraform.tfstate`）は手元に置かれ、�
 | `worker/` | EC2 で動く認識ワーカー（Rust） |
 | `worker-python/` | 前の Python 版。追跡のしかたを確かめるときの見本 |
 | `web/` | スマホで開く、試験用の送信ページ |
-| `monitor/` | いまの様子を構成図に重ねて見せるツール |
+| `monitor/` | いまの様子を構成図に重ねて見せるツール。`/cost` で費用の試算（月の件数・平均デバイス数・平均時間から、内訳とグラフを出す） |
 | `terraform/` | AWS に置くものの定義 |
 | `config/matrix.yaml` | 追跡と判定の設定 |
 | `diagrams/` | 構成図の元（drawio）。`old/` は、前に使っていた構成 |

@@ -95,16 +95,15 @@ tasks:
     cmds: ["FRAMES_BUCKET=- docker compose -f monitor/docker-compose.yml down"]
 
   loadtest:
-    desc: 負荷試験。例 task loadtest VIDEO=/path/people.mp4 PHONES=10 LOOPS=3（AWS の料金がかかる）
+    desc: 負荷試験。例 task loadtest VIDEO=/path/people.mp4 PHONES=10 MINUTES=3（AWS の料金がかかる）
     requires: {vars: [VIDEO]}
-    vars: {PHONES: '{{.PHONES | default "10"}}', LOOPS: '{{.LOOPS | default "3"}}'}
+    vars: {PHONES: '{{.PHONES | default "10"}}', MINUTES: '{{.MINUTES | default "3"}}'}
     cmds:
       - |
         set -eu
         file=$(mktemp); trap 'rm -f "$file"' EXIT
         printf 'HDT_ADMIN_URL=%s\nHDT_ADMIN_TOKEN=%s\nHDT_TOKEN=%s\nHDT_API=%s\n' "$({{.TF}} output -raw admin_url)" "$({{.TF}} output -raw admin_token)" "$({{.TF}} output -raw device_token)" "$({{.TF}} output -raw frames_url)" > "$file"
-        docker build -q -t hdt-load-test -f tools/Dockerfile tools >/dev/null
-        docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$file:/env:ro" -v "$PWD/tools/load_test.py:/load_test.py:ro" -v "{{.VIDEO}}:/video.mp4:ro" hdt-load-test python -u -B /load_test.py {{.PHONES}} {{.LOOPS}} 120
+        HDT_ENV="$file" tools/loadtest.sh -n {{.PHONES}} -t {{.MINUTES}} -v "{{.VIDEO}}"
 
   init:
     internal: true

@@ -6,6 +6,7 @@
 //
 //	GET /        … 画面（monitor.html に、構成図 diagram.svg を埋め込む）
 //	GET /data    … いまの様子（JSON）。集めるのは collect.go
+//	GET /cost    … 費用の試算（cost.html。AWS には聞きに行かない）
 //
 // 構成図は ../architecture-live.drawio が元。直したら ./diagram.sh で diagram.svg を作り直す。
 package main
@@ -22,6 +23,9 @@ import (
 
 //go:embed monitor.html
 var page string
+
+//go:embed cost.html
+var cost []byte
 
 //go:embed diagram.svg
 var diagram string
@@ -41,6 +45,11 @@ func main() {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(html)
+	})
+	mux.HandleFunc("GET /cost", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(cost)
 	})
 	mux.HandleFunc("GET /data", func(w http.ResponseWriter, _ *http.Request) {
 		c.watched()
