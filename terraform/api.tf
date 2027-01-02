@@ -185,6 +185,7 @@ resource "aws_api_gateway_method_response" "options" {
     "method.response.header.Access-Control-Allow-Headers" = true
     "method.response.header.Access-Control-Allow-Methods" = true
     "method.response.header.Access-Control-Allow-Origin"  = true
+    "method.response.header.Access-Control-Max-Age"       = true
   }
 }
 
@@ -198,6 +199,7 @@ resource "aws_api_gateway_integration_response" "options" {
     "method.response.header.Access-Control-Allow-Headers" = "'${each.value.allow_headers}'"
     "method.response.header.Access-Control-Allow-Methods" = "'${each.value.method},OPTIONS'"
     "method.response.header.Access-Control-Allow-Origin"  = local.origin
+    "method.response.header.Access-Control-Max-Age"       = "'7200'" # 送る前の確認（OPTIONS）の結果を 2 時間覚えさせる。ないと映像のたびに確認が来て、料金が 2 倍になる
   }
   depends_on = [aws_api_gateway_integration.options]
 }

@@ -181,7 +181,18 @@ func (a *app) deleteDevice(ctx context.Context, q query, _ body) (any, error) {
 	return ok, a.reset(ctx, id)
 }
 
-// crossings は、1 台の通過（新しい順）。
+// passes は、1 件の記録の中の通過（新しい順）。data は通過の配列（15 秒ぶん、古い順）。前の形は、1 件に通過が 1 つ。
+func passes(data string) ([]json.RawMessage, error) {
+	if !strings.HasPrefix(data, "[") {
+		return []json.RawMessage{json.RawMessage(data)}, nil
+	}
+	var list []json.RawMessage
+	err := json.Unmarshal([]byte(data), &list)
+	slices.Reverse(list)
+	return list, err
+}
+
+// crossings は、1 台の通過の記録（新しい順）。
 func (a *app) crossings(ctx context.Context, id string, limit int) ([]db.Item, error) {
 	out, err := a.table.Query(ctx, &dynamodb.QueryInput{TableName: a.table.Name, KeyConditionExpression: aws.String("pk = :p AND begins_with(sk, :x)"),
 		ScanIndexForward: aws.Bool(false), Limit: aws.Int32(int32(limit)), ExpressionAttributeValues: db.Item{":p": db.S(id), ":x": db.S("x#")}})
@@ -218,8 +229,13 @@ func (a *app) getDevice(ctx context.Context, q query, _ body) (any, error) {
 		return nil, err
 	}
 	for _, r := range rows {
-		out.Crossings = append(out.Crossings, json.RawMessage(db.Str(r, "data")))
+		list, err := passes(db.Str(r, "data"))
+		if err != nil {
+			return nil, err
+		}
+		out.Crossings = append(out.Crossings, list...)
 	}
+	out.Crossings = out.Crossings[:min(50, len(out.Crossings))]
 	snap, err := a.table.Get(ctx, out.ID, "snapshot", "")
 	if err != nil {
 		return nil, err
@@ -270,16 +286,22 @@ func (a *app) listCrossings(ctx context.Context, q query, _ body) (any, error) {
 			return nil, err
 		}
 		for _, it := range found {
-			var c struct {
-				TS      int64  `json:"ts_ms"`
-				Dir     string `json:"dir"`
-				TrackID int64  `json:"track_id"`
-				Line    string `json:"line"`
-			}
-			if err := json.Unmarshal([]byte(db.Str(it, "data")), &c); err != nil {
+			list, err := passes(db.Str(it, "data"))
+			if err != nil {
 				return nil, err
 			}
-			rows = append(rows, crossing{d.ID + "#" + db.Str(it, "sk"), d.ID, d.Name, d.Floor, c.TS, c.Dir, c.TrackID, c.Line})
+			for i, one := range list {
+				var c struct {
+					TS      int64  `json:"ts_ms"`
+					Dir     string `json:"dir"`
+					TrackID int64  `json:"track_id"`
+					Line    string `json:"line"`
+				}
+				if err := json.Unmarshal(one, &c); err != nil {
+					return nil, err
+				}
+				rows = append(rows, crossing{fmt.Sprintf("%s#%s#%d", d.ID, db.Str(it, "sk"), i), d.ID, d.Name, d.Floor, c.TS, c.Dir, c.TrackID, c.Line})
+			}
 		}
 	}
 	slices.SortStableFunc(rows, func(x, y crossing) int { return cmp.Compare(y.TS, x.TS) })

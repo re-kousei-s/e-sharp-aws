@@ -354,7 +354,7 @@ func main() {
 		}
 	}
 	a := &scaler{
-		Limits: Limits{Max: db.EnvInt("MAX_WORKERS", 4), PerWorker: db.EnvInt("PHONES_PER_WORKER", 10), Shrink: int64(db.EnvInt("SHRINK_SEC", 120)), Grace: int64(db.EnvInt("GRACE_SEC", 600)),
+		Limits: Limits{Max: db.EnvInt("MAX_WORKERS", 4), PerWorker: db.EnvInt("PHONES_PER_WORKER", 15), Shrink: int64(db.EnvInt("SHRINK_SEC", 120)), Grace: int64(db.EnvInt("GRACE_SEC", 600)),
 			StopBytes: int64(db.EnvInt("STOP_MB", 5000)) * 1e6, StopCount: db.EnvInt("STOP_COUNT", 20000)},
 		table: db.New(cfg), s3: s3.NewFromConfig(cfg), asg: autoscaling.NewFromConfig(cfg), gw: apigateway.NewFromConfig(cfg),
 		bucket: db.Must("FRAMES_BUCKET"), spot: db.Must("ASG_SPOT"), ondemand: db.Must("ASG_ONDEMAND"),

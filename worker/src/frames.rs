@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use openh264::{decoder::Decoder, formats::YUVSource};
 use serde_json::Value;
 
-const MAX_FRAMES: usize = 100; // 送信ページは 15 秒ぶん（75 枚）を 1 つにまとめる
+const MAX_FRAMES: usize = 100; // 送信ページは 15 秒ぶん（60 枚）を 1 つにまとめる
 
 /// BT.601（限られた範囲）の YUV 4:2:0 → BGR。ffmpeg の bgr24 への変換にそろえる
 fn to_bgr(yuv: &impl YUVSource) -> Image {

@@ -36,7 +36,7 @@ variable "max_workers" {
 variable "phones_per_worker" {
   description = "1 台のワーカーが受け持つ端末の数"
   type        = number
-  default     = 10
+  default     = 15
 }
 
 variable "grace_seconds" {

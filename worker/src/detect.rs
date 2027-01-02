@@ -1,8 +1,10 @@
 //! YOLOX の人の検出（OpenVINO の C API）。worker/common/detector_yolox.py の RECT + openvino と同じ前処理・後処理。
 use anyhow::{Context, Result, anyhow};
 use openvino::{Core, DeviceType, ElementType, InferRequest, RwPropertyKey, Shape, Tensor};
+use std::{collections::HashMap, path::Path};
 
 const SIZE: usize = 416;
+pub const BATCH: usize = 4; // 入力の大きさを決めたモデルは、この枚数をまとめて認識する（1 枚ずつより 2 割ほど速い）
 
 pub struct Image {
     pub w: usize,
@@ -10,11 +12,17 @@ pub struct Image {
     pub bgr: Vec<u8>,
 }
 
-pub struct Detector {
-    // request は core とモデルより先に捨てる（宣言の順に捨てられる）
+struct Net {
+    // request はモデルより先に捨てる（宣言の順に捨てられる）
     request: InferRequest,
     _compiled: openvino::CompiledModel,
-    _core: Core,
+}
+
+pub struct Detector {
+    nets: HashMap<(usize, usize), Option<Net>>, // (縦, 横) → 大きさを決めた 4 枚用のモデル。ファイルがない大きさは None
+    any: Option<Net>,                           // どの大きさでも使える 1 枚用のモデル
+    core: Core,                                 // モデルより後に捨てる
+    model: String,
     min_score: f32,
 }
 
@@ -59,56 +67,118 @@ fn resize(src: &Image, dw: usize, dh: usize) -> Vec<u8> {
     out
 }
 
+/// 枠 xyxy（元の画像の座標）とスコア
+pub type Found = Vec<([f32; 4], f32)>;
+
+/// 入力の大きさ：(縮めた横, 縮めた縦, 32 の倍数にそろえた縦, 同じく横, 縮尺)
+fn fit(img: &Image) -> (usize, usize, usize, usize, f64) {
+    let r = SIZE as f64 / img.w.max(img.h) as f64;
+    let (nw, nh) = ((img.w as f64 * r).round_ties_even() as usize, (img.h as f64 * r).round_ties_even() as usize);
+    (nw, nh, nh.div_ceil(32) * 32, nw.div_ceil(32) * 32, r)
+}
+
+/// 画像 1 枚を、モデルの入力の 1 枚ぶん（BGR の順に 3 面）に書く
+fn fill(img: &Image, data: &mut [f32]) {
+    let (nw, nh, height, width, _) = fit(img);
+    let small = resize(img, nw, nh);
+    data.fill(114.0);
+    for y in 0..nh {
+        for x in 0..nw {
+            for c in 0..3 {
+                data[c * height * width + y * width + x] = small[(y * nw + x) * 3 + c] as f32;
+            }
+        }
+    }
+}
+
+/// モデルの出力の 1 枚ぶん（候補の数 × 85）を、枠にする
+fn boxes(out: &[f32], img: &Image, min_score: f32) -> Found {
+    let (_, _, height, width, r) = fit(img);
+    let mut found = vec![];
+    let mut i = 0;
+    for stride in [8usize, 16, 32] {
+        for gy in 0..height / stride {
+            for gx in 0..width / stride {
+                let o = &out[i * 85..i * 85 + 85];
+                i += 1;
+                let score = o[4] * o[5];
+                if score < min_score {
+                    continue;
+                }
+                let s = stride as f32;
+                let (cx, cy) = ((o[0] + gx as f32) * s, (o[1] + gy as f32) * s);
+                let (w, h) = (o[2].exp() * s, o[3].exp() * s);
+                let r = r as f32;
+                found.push(([(cx - w / 2.0) / r, (cy - h / 2.0) / r, (cx + w / 2.0) / r, (cy + h / 2.0) / r], score));
+            }
+        }
+    }
+    nms(found, min_score, 0.5)
+}
+
 impl Detector {
+    /// model は、どの大きさでも使えるモデル（….dyn.onnx）。大きさを決めたモデル（….縦x横.b4.onnx）が隣にあれば、そちらを使う
     pub fn new(model: &str, min_score: f32) -> Result<Self> {
         let mut core = Core::new().map_err(|e| anyhow!("OpenVINO を読み込めない: {e}"))?;
         core.set_property(&DeviceType::CPU, &RwPropertyKey::HintPerformanceMode, "LATENCY")?;
         core.set_property(&DeviceType::CPU, &RwPropertyKey::InferenceNumThreads, "1")?;
-        let net = core.read_model_from_file(model, "").with_context(|| format!("モデルを読めない: {model}"))?;
-        let mut compiled = core.compile_model(&net, DeviceType::CPU)?;
-        Ok(Self { request: compiled.create_infer_request()?, _compiled: compiled, _core: core, min_score })
+        let mut d = Self { nets: HashMap::new(), any: None, core, model: model.into(), min_score };
+        if !d.fixed(256, 416)? {
+            d.any()?; // 16:9 の横向き（ふだんの映像）は、先に準備しておく
+        }
+        Ok(d)
     }
 
-    /// (枠 xyxy, スコア)。枠は元の画像の座標。
-    pub fn detect(&mut self, img: &Image) -> Result<Vec<([f32; 4], f32)>> {
-        let r = SIZE as f64 / img.w.max(img.h) as f64;
-        let (nw, nh) = ((img.w as f64 * r).round_ties_even() as usize, (img.h as f64 * r).round_ties_even() as usize);
-        let (height, width) = (nh.div_ceil(32) * 32, nw.div_ceil(32) * 32);
-        let small = resize(img, nw, nh);
-        let mut input = Tensor::new(ElementType::F32, &Shape::new(&[1, 3, height as i64, width as i64])?)?;
-        let data = input.get_data_mut::<f32>()?;
-        data.fill(114.0);
-        for y in 0..nh {
-            for x in 0..nw {
-                for c in 0..3 {
-                    data[c * height * width + y * width + x] = small[(y * nw + x) * 3 + c] as f32;
+    fn load(&mut self, path: &str) -> Result<Net> {
+        let net = self.core.read_model_from_file(path, "").with_context(|| format!("モデルを読めない: {path}"))?;
+        let mut compiled = self.core.compile_model(&net, DeviceType::CPU)?;
+        Ok(Net { request: compiled.create_infer_request()?, _compiled: compiled })
+    }
+
+    fn any(&mut self) -> Result<&mut Net> {
+        if self.any.is_none() {
+            self.any = Some(self.load(&self.model.clone())?);
+        }
+        Ok(self.any.as_mut().unwrap())
+    }
+
+    /// この大きさ専用のモデルを用意する。なければ false
+    fn fixed(&mut self, height: usize, width: usize) -> Result<bool> {
+        if !self.nets.contains_key(&(height, width)) {
+            let path = self.model.replace(".dyn.", &format!(".{height}x{width}.b{BATCH}."));
+            let net = if path != self.model && Path::new(&path).exists() { Some(self.load(&path)?) } else { None };
+            self.nets.insert((height, width), net);
+        }
+        Ok(self.nets[&(height, width)].is_some())
+    }
+
+    /// 画像ごとの枠。大きさが同じものが続く間は、まとめて認識する
+    pub fn detect(&mut self, images: &[&Image]) -> Result<Vec<Found>> {
+        let mut all = vec![];
+        for same in images.chunk_by(|a, b| (a.w, a.h) == (b.w, b.h)) {
+            let (_, _, height, width, _) = fit(same[0]);
+            let fixed = self.fixed(height, width)?;
+            let batch = if fixed { BATCH } else { 1 };
+            let min_score = self.min_score;
+            let net = if fixed { self.nets.get_mut(&(height, width)).unwrap().as_mut().unwrap() } else { self.any()? };
+            let size = 3 * height * width;
+            for part in same.chunks(batch) {
+                let mut input = Tensor::new(ElementType::F32, &Shape::new(&[batch as i64, 3, height as i64, width as i64])?)?;
+                let data = input.get_data_mut::<f32>()?;
+                data.fill(114.0); // 端数のときの余りは、何も写っていない画像にする
+                for (img, d) in part.iter().zip(data.chunks_exact_mut(size)) {
+                    fill(img, d);
                 }
+                net.request.set_input_tensor(&input)?;
+                net.request.infer()?;
+                let output = net.request.get_output_tensor()?;
+                let shape = output.get_shape()?;
+                anyhow::ensure!(shape.get_dimensions().first() == Some(&(batch as i64)), "モデルの出力の枚数が違う: {:?}", shape.get_dimensions());
+                let out = output.get_data::<f32>()?; // (枚数, 候補の数, 85)
+                all.extend(part.iter().zip(out.chunks_exact(out.len() / batch)).map(|(img, o)| boxes(o, img, min_score)));
             }
         }
-        self.request.set_input_tensor(&input)?;
-        self.request.infer()?;
-        let output = self.request.get_output_tensor()?;
-        let out = output.get_data::<f32>()?; // (候補の数, 85)
-        let mut found: Vec<([f32; 4], f32)> = vec![];
-        let mut i = 0;
-        for stride in [8usize, 16, 32] {
-            for gy in 0..height / stride {
-                for gx in 0..width / stride {
-                    let o = &out[i * 85..i * 85 + 85];
-                    i += 1;
-                    let score = o[4] * o[5];
-                    if score < self.min_score {
-                        continue;
-                    }
-                    let s = stride as f32;
-                    let (cx, cy) = ((o[0] + gx as f32) * s, (o[1] + gy as f32) * s);
-                    let (w, h) = (o[2].exp() * s, o[3].exp() * s);
-                    let r = r as f32;
-                    found.push(([(cx - w / 2.0) / r, (cy - h / 2.0) / r, (cx + w / 2.0) / r, (cy + h / 2.0) / r], score));
-                }
-            }
-        }
-        Ok(nms(found, self.min_score, 0.5))
+        Ok(all)
     }
 }
 

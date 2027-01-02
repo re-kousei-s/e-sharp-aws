@@ -52,7 +52,7 @@
 <!--
   サーバーレス構成の送信ページ。アプリ（Kotlin）を作るときの見本も兼ねる。送り方の決まり：
     POST <API>  ヘッダー: content-type: application/json / x-device-token / x-camera-id / x-batch-id（重複の排除。端末ID-先頭の撮影時刻）
-    本文: {"ts_ms":[撮影時刻(ミリ秒・サーバーの時計に合わせる), …], "h264":"base64"}  … 長い辺 640、5fps、500kbps、5 秒（25 枚）ずつ
+    本文: {"ts_ms":[撮影時刻(ミリ秒・サーバーの時計に合わせる), …], "h264":"base64"}  … 長い辺 640、4fps、500kbps、15 秒（60 枚）ずつ
           H.264 は Annex B。束の先頭は必ずキーフレームにして、束だけでデコードできるようにする（B フレームなし・枚数と時刻の数は同じ）
           H.264 にできないブラウザは {"frames":[{"ts_ms", "jpeg":"base64"}]}（5 枚ずつ）
     POST は 1 本ずつ順番に送る（追い越すと、古いほうのフレームは数えられない）
@@ -100,8 +100,8 @@
 "use strict";
 // 接続先は config.js（Terraform が書く）から読む。api：映像の送り先、cameras：端末の一覧、admin：管理の Lambda（累計・認識の ON/OFF・静止画・ライブ）
 const { api: API, cameras: CAMERAS, admin: ADMIN } = window.HDT;
-const FPS = 5, LONG_SIDE = 640, QUALITY = 0.8, BATCH = 50;
-const GROUP = 75, BITRATE = 500_000;   // H.264 は 15 秒ぶんを 1 つにまとめる（料金は送る回数で決まる）
+const FPS = 4, LONG_SIDE = 640, QUALITY = 0.8, BATCH = 50;
+const GROUP = FPS * 15, BITRATE = 500_000;   // H.264 は 15 秒ぶんを 1 つにまとめる（料金は送る回数で決まる）
 const POLL_MS = 10000;   // サーバーへの問い合わせの間隔
 const MAX_AGE_MS = 120000;   // 通信が切れている間はためておき、これより古いものは送らない
 

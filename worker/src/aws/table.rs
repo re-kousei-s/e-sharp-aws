@@ -1,7 +1,7 @@
 //! DynamoDB の表：線の設定・追跡と判定の状態・通過の記録・ワーカーの起動の記録。
 use super::{Aws, n, now_ms, s};
 use anyhow::{Context, Result};
-use aws_sdk_dynamodb::{primitives::Blob, types::{AttributeValue as A, Put, TransactWriteItem}};
+use aws_sdk_dynamodb::{primitives::Blob, types::AttributeValue as A};
 use hdt_worker::pipeline::{Crossing, Totals};
 use std::collections::HashMap;
 
@@ -10,6 +10,7 @@ pub struct Row {
     pub totals: Totals,
     pub blob: Option<Vec<u8>>,
     seen: Option<A>,
+    last: Option<(String, String)>, // 最後に処理した映像の通過（sk, data）
 }
 
 impl Aws {
@@ -26,37 +27,45 @@ impl Aws {
 
     pub async fn state(&self, camera: &str) -> Result<Row> {
         let item = self.get(camera, "state").await?;
+        let text = |k: &str| item.as_ref().and_then(|i| i.get(k)).and_then(|v| v.as_s().ok()).cloned();
         let num = |k: &str| item.as_ref().and_then(|i| i.get(k)).and_then(|v| v.as_n().ok()).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
         Ok(Row {
             totals: Totals { n_in: num("n_in"), n_out: num("n_out"), frames: num("frames"), last_ts: num("last_ts"), lag_max: num("lag_max") },
             blob: item.as_ref().and_then(|i| i.get("rs")).and_then(|v| v.as_b().ok()).map(|b| b.as_ref().to_vec()),
             seen: item.as_ref().and_then(|i| i.get("last_ts")).cloned(),
+            last: text("xk").zip(text("x")),
         })
     }
 
-    /// 状態と通過をまとめて書く（まとめて書くと料金が 2 倍なので、通過がなければ状態だけを書く）。読んだあとに別のワーカーが書いていたら失敗する（二重に数えない）
+    /// 状態を書いてから、通過の記録を書く。2 つをトランザクションにすると料金が 2 倍なので、分けて書く。
+    /// 状態には、この映像の通過（x・xk）も入れておく。記録を書く前に落ちても、映像は S3 に残っているので、次に処理した人が rewrite で書き直せる。
+    /// 読んだあとに別のワーカーが状態を書いていたら失敗する（二重に数えない）
     pub async fn save(&self, camera: &str, row: Row, totals: &Totals, blob: Vec<u8>, crossings: &[Crossing]) -> Result<()> {
-        const SAME: &str = "last_ts = :old";
-        const NEW: &str = "attribute_not_exists(pk)";
-        let mut put = Put::builder().table_name(&self.table).item("pk", s(camera)).item("sk", s("state")).item("rs", A::B(Blob::new(blob)))
+        let list: Vec<_> = crossings.iter().map(|c| serde_json::json!({"ts_ms": c.ts_ms, "dir": c.dir, "track_id": c.track_id, "line": c.line})).collect();
+        let last = crossings.first().map(|c| (c.key.clone(), serde_json::Value::from(list).to_string()));
+        let mut put = self.ddb.put_item().table_name(&self.table).item("pk", s(camera)).item("sk", s("state")).item("rs", A::B(Blob::new(blob)))
             .item("n_in", n(totals.n_in)).item("n_out", n(totals.n_out)).item("frames", n(totals.frames)).item("last_ts", n(totals.last_ts)).item("lag_max", n(totals.lag_max));
+        if let Some((key, data)) = &last {
+            put = put.item("xk", s(key)).item("x", s(data));
+        }
         put = match row.seen {
-            Some(old) => put.condition_expression(SAME).expression_attribute_values(":old", old),
-            None => put.condition_expression(NEW),
+            Some(old) => put.condition_expression("last_ts = :old").expression_attribute_values(":old", old),
+            None => put.condition_expression("attribute_not_exists(pk)"),
         };
-        let put = put.build()?;
-        if crossings.is_empty() {
-            self.ddb.put_item().table_name(&self.table).set_item(Some(put.item)).set_condition_expression(put.condition_expression)
-                .set_expression_attribute_values(put.expression_attribute_values).send().await?;
-            return Ok(());
+        put.send().await?;
+        self.record(camera, &last).await
+    }
+
+    /// 最後に書いた状態の、通過の記録を書き直す（同じ場所に同じ中身なので、何度書いてもよい）
+    pub async fn rewrite(&self, camera: &str, row: &Row) -> Result<()> {
+        self.record(camera, &row.last).await
+    }
+
+    /// 通過の記録。映像 1 つ（15 秒）ぶんを、1 件にまとめる。sk は最初の通過の x#時刻#番号、data は通過の配列（古い順）
+    async fn record(&self, camera: &str, last: &Option<(String, String)>) -> Result<()> {
+        if let Some((key, data)) = last {
+            self.ddb.put_item().table_name(&self.table).item("pk", s(camera)).item("sk", s(key)).item("data", s(data)).send().await?;
         }
-        let mut writes = vec![TransactWriteItem::builder().put(put).build()];
-        for c in crossings {
-            let data = serde_json::json!({"ts_ms": c.ts_ms, "dir": c.dir, "track_id": c.track_id, "line": c.line});
-            let put = Put::builder().table_name(&self.table).item("pk", s(camera)).item("sk", s(&c.key)).item("data", s(data.to_string())).build()?;
-            writes.push(TransactWriteItem::builder().put(put).build());
-        }
-        self.ddb.transact_write_items().set_transact_items(Some(writes)).send().await?;
         Ok(())
     }
 

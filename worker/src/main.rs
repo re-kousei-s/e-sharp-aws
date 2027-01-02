@@ -66,14 +66,12 @@ impl Ctx {
                 return Ok(());
             }
         };
-        let mut records = vec![];
-        for (ts_ms, img) in &images {
-            if now_ms() - ts_ms > self.stale_ms {
-                continue;
-            }
-            let dets = detector.detect(img)?.into_iter().map(|(b, score)| (b.map(|v| round_to(v, 1)), round_to(score, 3))).collect();
-            records.push(Record { ts_ms: *ts_ms, w: img.w, h: img.h, dets });
-        }
+        let fresh: Vec<_> = images.iter().filter(|(ts_ms, _)| now_ms() - ts_ms <= self.stale_ms).collect();
+        let found = detector.detect(&fresh.iter().map(|(_, img)| img).collect::<Vec<_>>())?;
+        let records: Vec<_> = fresh.iter().zip(found).map(|((ts_ms, img), f)| {
+            let dets = f.into_iter().map(|(b, score)| (b.map(|v| round_to(v, 1)), round_to(score, 3))).collect();
+            Record { ts_ms: *ts_ms, w: img.w, h: img.h, dets }
+        }).collect();
         if records.len() < images.len() {
             println!("古い映像を捨てた {camera}: {} 枚", images.len() - records.len());
         }
@@ -86,6 +84,9 @@ impl Ctx {
         let mut state = State::load(row.blob.as_deref()); // 読めなければ、累計だけ引き継いで追跡をやり直す
         let mut totals = row.totals.clone();
         let crossings = pipeline::advance(&self.agg, &self.over, &lines, &mut state, &mut totals, &records, now_ms)?;
+        if totals.frames == row.totals.frames {
+            return self.aws.rewrite(camera, &row).await; // 前に状態まで書けている映像。通過の記録を書く前に落ちていたかもしれないので、書き直す
+        }
         let blob = state.save().context("状態を保存できない")?;
         self.aws.save(camera, row, &totals, blob, &crossings).await?;
         for c in crossings {
